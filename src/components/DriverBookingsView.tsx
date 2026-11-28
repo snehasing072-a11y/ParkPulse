@@ -417,6 +417,16 @@ export function DriverBookingsView({
                       <MapPin className="h-3.5 w-3.5 shrink-0" />
                       {booking.lot_area} · {booking.lot_address}
                     </p>
+                    {booking.floor_name && booking.zone_name && (
+                      <p className="mt-1 text-xs font-semibold text-[#008C99]">
+                        {booking.floor_name} · {booking.zone_name}
+                        {booking.allocation_mode === 'auto_zone'
+                          ? ' · Smart Auto-Assigned'
+                          : booking.allocation_mode === 'selected_zone'
+                            ? ' · Selected Zone'
+                            : ''}
+                      </p>
+                    )}
                   </div>
 
                   <div className="text-left sm:text-right">
@@ -820,6 +830,14 @@ export function DriverBookingsView({
                   {qrBooking.spaces_reserved} ({qrBooking.vehicle_type})
                 </span>
               </div>
+              {qrBooking.floor_name && qrBooking.zone_name && (
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Floor &amp; Zone</span>
+                  <span className="font-semibold text-[#101828]">
+                    {qrBooking.floor_name} · {qrBooking.zone_name}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span className="text-slate-500">Free Cancellation Until</span>
                 <span className="font-mono font-semibold text-[#008C99]">

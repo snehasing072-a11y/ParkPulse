@@ -8,6 +8,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
@@ -60,6 +61,7 @@ class ParkingLot(Base):
     closing_time = Column(String(10), nullable=False)  # HH:MM or 24:00
     is_24_hours = Column(Boolean, default=False, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
+    entrances_json = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utc_now, nullable=False)
 
     owner = relationship("User", back_populates="owned_lots")
@@ -67,6 +69,8 @@ class ParkingLot(Base):
     historical_occupancy = relationship("HistoricalOccupancy", back_populates="lot", cascade="all, delete-orphan")
     predictions = relationship("Prediction", back_populates="lot", cascade="all, delete-orphan")
     bookings = relationship("Booking", back_populates="lot", cascade="all, delete-orphan")
+    floors = relationship("ParkingFloor", back_populates="lot", cascade="all, delete-orphan")
+    zones = relationship("ParkingZone", back_populates="lot", cascade="all, delete-orphan")
 
 
 class OccupancyRecord(Base):
@@ -201,6 +205,11 @@ class Booking(Base):
     booking_reference = Column(String(32), unique=True, index=True, nullable=False)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     lot_id = Column(Integer, ForeignKey("parking_lots.id", ondelete="CASCADE"), nullable=False, index=True)
+    floor_id = Column(Integer, ForeignKey("parking_floors.id", ondelete="SET NULL"), nullable=True, index=True)
+    zone_id = Column(Integer, ForeignKey("parking_zones.id", ondelete="SET NULL"), nullable=True, index=True)
+    floor_name_snapshot = Column(String(120), nullable=True)
+    zone_name_snapshot = Column(String(120), nullable=True)
+    allocation_mode = Column(String(32), default="facility_general", nullable=False)  # selected_zone, auto_zone, facility_general
     vehicle_type = Column(String(20), nullable=False)
     vehicle_number = Column(String(32), nullable=True)
     spaces_reserved = Column(Integer, nullable=False)
@@ -236,6 +245,8 @@ class Booking(Base):
 
     user = relationship("User", back_populates="bookings")
     lot = relationship("ParkingLot", back_populates="bookings")
+    floor = relationship("ParkingFloor", foreign_keys=[floor_id])
+    zone = relationship("ParkingZone", foreign_keys=[zone_id])
     payments = relationship("PaymentTransaction", back_populates="booking", cascade="all, delete-orphan")
     ledger_entries = relationship("LedgerEntry", back_populates="booking", cascade="all, delete-orphan")
     incidents = relationship("CancellationIncident", back_populates="booking", cascade="all, delete-orphan")
@@ -243,6 +254,7 @@ class Booking(Base):
 
     __table_args__ = (
         Index("ix_bookings_lot_status_window", "lot_id", "status", "start_time", "end_time"),
+        Index("ix_bookings_zone_status_window", "zone_id", "status", "start_time", "end_time"),
     )
 
 
@@ -255,19 +267,43 @@ class PaymentTransaction(Base):
     payment_reference = Column(String(64), unique=True, nullable=False)
     transaction_type = Column(String(32), default="charge", nullable=False)  # charge, refund
     parent_payment_id = Column(Integer, nullable=True)
+    gateway = Column(String(32), default="internal_test", nullable=False)  # razorpay, internal_test
+    gateway_order_id = Column(String(100), nullable=True, index=True)
+    gateway_payment_id = Column(String(100), nullable=True, index=True)
+    gateway_refund_id = Column(String(100), nullable=True, index=True)
+    gateway_signature = Column(String(255), nullable=True)
+    gateway_status = Column(String(40), nullable=True)
+    amount_paise = Column(Integer, nullable=True)
+    gateway_payload_json = Column(Text, nullable=True)
     payment_mode = Column(String(32), default="test_mode", nullable=False)
     payment_method = Column(String(32), nullable=False)
     parking_amount_inr = Column(Float, nullable=False)
     convenience_fee_inr = Column(Float, nullable=False)
     total_amount_inr = Column(Float, nullable=False)
     currency = Column(String(8), default="INR", nullable=False)
-    status = Column(String(32), nullable=False)  # simulated_succeeded, simulated_failed, simulated_refunded
+    status = Column(String(32), nullable=False)  # order_created, simulated_succeeded, simulated_failed, simulated_refunded, razorpay_succeeded, razorpay_failed, razorpay_refunded
     failure_reason = Column(String(255), nullable=True)
     is_test_mode = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=utc_now, nullable=False)
 
     booking = relationship("Booking", back_populates="payments")
     ledger_entries = relationship("LedgerEntry", back_populates="payment", cascade="all, delete-orphan")
+
+
+class PaymentWebhookEvent(Base):
+    __tablename__ = "payment_webhook_events"
+
+    id = Column(Integer, primary_key=True, index=True)
+    event_id = Column(String(120), unique=True, nullable=True, index=True)
+    event_type = Column(String(80), nullable=False, index=True)
+    gateway = Column(String(32), default="razorpay", nullable=False)
+    gateway_order_id = Column(String(100), nullable=True, index=True)
+    gateway_payment_id = Column(String(100), nullable=True, index=True)
+    gateway_refund_id = Column(String(100), nullable=True, index=True)
+    signature_verified = Column(Boolean, default=False, nullable=False)
+    processing_status = Column(String(40), default="received", nullable=False)
+    payload_json = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
 
 
 class LedgerEntry(Base):
@@ -322,4 +358,87 @@ class LoyaltyTransaction(Base):
 
     user = relationship("User", back_populates="loyalty_transactions")
     booking = relationship("Booking", back_populates="loyalty_transactions")
+
+
+class ParkingFloor(Base):
+    __tablename__ = "parking_floors"
+
+    id = Column(Integer, primary_key=True, index=True)
+    lot_id = Column(Integer, ForeignKey("parking_lots.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(120), nullable=False)
+    floor_code = Column(String(32), nullable=True)
+    level_order = Column(Integer, default=0, nullable=False)
+    description = Column(String(255), nullable=True)
+    entrance_gate = Column(String(120), nullable=True)
+    is_active = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+    lot = relationship("ParkingLot", back_populates="floors")
+    zones = relationship("ParkingZone", back_populates="floor", cascade="all, delete-orphan")
+
+    __table_args__ = (
+        UniqueConstraint("lot_id", "name", name="uq_floor_lot_name"),
+    )
+
+
+class ParkingZone(Base):
+    __tablename__ = "parking_zones"
+
+    id = Column(Integer, primary_key=True, index=True)
+    lot_id = Column(Integer, ForeignKey("parking_lots.id", ondelete="CASCADE"), nullable=False, index=True)
+    floor_id = Column(Integer, ForeignKey("parking_floors.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(120), nullable=False)
+    zone_code = Column(String(32), nullable=True)
+    total_capacity = Column(Integer, nullable=False)
+    bookable_capacity = Column(Integer, default=0, nullable=False)
+    supported_vehicles = Column(String(20), default="both", nullable=False)  # car, bike, both
+    price_per_hour_override = Column(Float, nullable=True)
+    is_active = Column(Boolean, default=True, nullable=False)
+    availability_status = Column(String(32), default="available", nullable=False)  # available, temporarily_unavailable, maintenance
+    entrance_name = Column(String(120), nullable=True)
+    exit_name = Column(String(120), nullable=True)
+    walking_distance_m = Column(Integer, nullable=True)
+    opening_time = Column(String(10), nullable=True)
+    closing_time = Column(String(10), nullable=True)
+    is_24_hours = Column(Boolean, nullable=True)
+    sensor_external_id = Column(String(100), nullable=True)
+    pms_zone_code = Column(String(100), nullable=True)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+    lot = relationship("ParkingLot", back_populates="zones")
+    floor = relationship("ParkingFloor", back_populates="zones")
+    zone_history = relationship("ZoneHistoricalOccupancy", back_populates="zone", cascade="all, delete-orphan")
+
+    __table_args__ = (
+        UniqueConstraint("floor_id", "name", name="uq_zone_floor_name"),
+    )
+
+
+class ZoneHistoricalOccupancy(Base):
+    __tablename__ = "zone_historical_occupancy"
+
+    id = Column(Integer, primary_key=True, index=True)
+    lot_id = Column(Integer, ForeignKey("parking_lots.id", ondelete="CASCADE"), nullable=False, index=True)
+    floor_id = Column(Integer, ForeignKey("parking_floors.id", ondelete="CASCADE"), nullable=False, index=True)
+    zone_id = Column(Integer, ForeignKey("parking_zones.id", ondelete="CASCADE"), nullable=False, index=True)
+    timestamp = Column(DateTime, nullable=False, index=True)
+    occupied_slots = Column(Integer, nullable=False)
+    capacity = Column(Integer, nullable=False)
+    occupancy_rate = Column(Float, nullable=False)
+    hour = Column(Integer, nullable=False)
+    minute_bin = Column(Integer, nullable=False)
+    day_of_week = Column(Integer, nullable=False)
+    is_weekend = Column(Boolean, nullable=False)
+    source_type = Column(String(32), default="live", nullable=False)  # live, pms, historical
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+
+    zone = relationship("ParkingZone", back_populates="zone_history")
+
+    __table_args__ = (
+        UniqueConstraint("zone_id", "timestamp", "source_type", name="uq_zone_hist_ts"),
+        Index("ix_zone_hist_dow_hour", "zone_id", "day_of_week", "hour", "minute_bin"),
+    )
+
 

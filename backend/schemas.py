@@ -167,6 +167,8 @@ class DiscoverLotItem(BaseModel):
     high_uncertainty: bool = False
     uncertainty_warning: Optional[str] = None
     score: Optional[float] = None
+    floors_count: int = 0
+    zones_count: int = 0
 
 
 class DiscoverResponse(BaseModel):
@@ -447,6 +449,8 @@ class OwnerFacilityResponse(BaseModel):
     closing_time: str
     is_24_hours: bool
     is_active: bool
+    floors_count: int = 0
+    zones_count: int = 0
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -470,6 +474,8 @@ class OwnerDashboardSummary(BaseModel):
     inactive_facilities: int
     total_capacity: int
     total_bookable_capacity: int
+    total_floors: int = 0
+    total_zones: int = 0
     booking_stats: OwnerBookingStats
 
 
@@ -545,10 +551,22 @@ class BookingAvailabilityResponse(BaseModel):
     free_cancellation_deadline: str
     cancellation_policy: CancellationPolicySummary
     inventory_source: str = "Confirmed Owner Bookable Capacity"
+    has_floors_zones: bool = False
+    allocation_mode: str = "facility_general"
+    selected_floor_id: Optional[int] = None
+    selected_zone_id: Optional[int] = None
+    selected_floor_name: Optional[str] = None
+    selected_zone_name: Optional[str] = None
+    recommended_floor_id: Optional[int] = None
+    recommended_zone_id: Optional[int] = None
+    floors: list["BookingFloorOption"] = []
 
 
 class BookingHoldRequest(BaseModel):
     lot_id: int = Field(..., ge=1)
+    floor_id: Optional[int] = Field(None, ge=1)
+    zone_id: Optional[int] = Field(None, ge=1)
+    preference: PreferenceType = "best_match"
     start_time: str = Field(..., min_length=10, max_length=40)
     end_time: str = Field(..., min_length=10, max_length=40)
     vehicle_type: VehicleType
@@ -620,6 +638,12 @@ class PaymentTransactionResponse(BaseModel):
     payment_reference: str
     transaction_type: str = "charge"
     parent_payment_id: Optional[int] = None
+    gateway: str = "internal_test"
+    gateway_order_id: Optional[str] = None
+    gateway_payment_id: Optional[str] = None
+    gateway_refund_id: Optional[str] = None
+    gateway_status: Optional[str] = None
+    amount_paise: Optional[int] = None
     payment_mode: str
     payment_method: str
     parking_amount_inr: float
@@ -661,6 +685,11 @@ class BookingRecordResponse(BaseModel):
     lot_name: str
     lot_address: str
     lot_area: str
+    floor_id: Optional[int] = None
+    zone_id: Optional[int] = None
+    floor_name: Optional[str] = None
+    zone_name: Optional[str] = None
+    allocation_mode: str = "facility_general"
     vehicle_type: str
     vehicle_number: Optional[str] = None
     spaces_reserved: int
@@ -698,8 +727,13 @@ class BookingRecordResponse(BaseModel):
     refund_reference: Optional[str] = None
     no_show_marked_at: Optional[datetime] = None
     payment_mode: str = "test_mode"
+    payment_gateway: str = "internal_test"
+    payment_method: Optional[str] = None
     payment_status: Optional[str] = None
     payment_reference: Optional[str] = None
+    razorpay_order_id: Optional[str] = None
+    razorpay_payment_id: Optional[str] = None
+    razorpay_refund_id: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -876,6 +910,310 @@ class OwnerRetentionResponse(BaseModel):
     tier_breakdown: dict[str, int]
     top_repeat_facilities: list[OwnerRetentionFacilityRow]
     empty_state_message: str
+
+
+# --- Phase 6: Multi-Level Floors, Zones, Smart Recommendations & Telemetry ---
+
+ZoneAvailabilityStatusType = Literal["available", "temporarily_unavailable", "maintenance"]
+
+
+class FacilityEntranceItem(BaseModel):
+    name: str = Field(..., min_length=2, max_length=100)
+    gate_type: Literal["entry", "exit", "entry_exit"] = "entry_exit"
+    notes: Optional[str] = Field(None, max_length=200)
+
+    @field_validator("name")
+    @classmethod
+    def clean_entrance_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Entrance name must be at least 2 characters.")
+        return cleaned
+
+
+class FacilityEntrancesUpdateRequest(BaseModel):
+    entrances: list[FacilityEntranceItem] = Field(default_factory=list, max_length=20)
+
+
+class ParkingFloorCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    floor_code: Optional[str] = Field(None, max_length=32)
+    level_order: int = Field(0, ge=-20, le=50)
+    description: Optional[str] = Field(None, max_length=255)
+    entrance_gate: Optional[str] = Field(None, max_length=120)
+    is_active: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def clean_floor_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Floor name must be at least 2 characters.")
+        return cleaned
+
+
+class ParkingFloorUpdate(ParkingFloorCreate):
+    pass
+
+
+class ParkingZoneCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    zone_code: Optional[str] = Field(None, max_length=32)
+    total_capacity: int = Field(..., ge=1, le=10000)
+    bookable_capacity: int = Field(..., ge=0, le=10000)
+    supported_vehicles: SupportedVehiclesType = "both"
+    price_per_hour_override: Optional[float] = Field(None, ge=0.0, le=5000.0)
+    is_active: bool = True
+    availability_status: ZoneAvailabilityStatusType = "available"
+    entrance_name: Optional[str] = Field(None, max_length=120)
+    exit_name: Optional[str] = Field(None, max_length=120)
+    walking_distance_m: Optional[int] = Field(None, ge=0, le=2000)
+    opening_time: Optional[str] = Field(None, pattern=r"^\d{2}:\d{2}$")
+    closing_time: Optional[str] = Field(None, pattern=r"^\d{2}:\d{2}$")
+    is_24_hours: Optional[bool] = None
+    sensor_external_id: Optional[str] = Field(None, max_length=100)
+    pms_zone_code: Optional[str] = Field(None, max_length=100)
+
+    @field_validator("name")
+    @classmethod
+    def clean_zone_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Zone name must be at least 2 characters.")
+        return cleaned
+
+    @field_validator("opening_time")
+    @classmethod
+    def clean_zone_open(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        return _validate_hhmm(value, allow_24_end=False)
+
+    @field_validator("closing_time")
+    @classmethod
+    def clean_zone_close(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        return _validate_hhmm(value, allow_24_end=True)
+
+    def validate_business_rules(self) -> None:
+        if self.bookable_capacity > self.total_capacity:
+            raise ValueError("Zone bookable capacity cannot exceed zone total capacity.")
+        if (self.opening_time and not self.closing_time) or (self.closing_time and not self.opening_time):
+            if self.is_24_hours is not True:
+                raise ValueError("Provide both opening and closing times for a zone, or leave both blank to inherit facility hours.")
+        if self.opening_time and self.closing_time and self.is_24_hours is not True and self.opening_time == self.closing_time:
+            raise ValueError("Zone opening and closing times cannot be identical unless marked 24 Hours.")
+
+
+class ParkingZoneUpdate(ParkingZoneCreate):
+    pass
+
+
+class ZoneAvailabilityToggleRequest(BaseModel):
+    is_active: Optional[bool] = None
+    availability_status: Optional[ZoneAvailabilityStatusType] = None
+
+
+class ZoneTelemetryRecordInput(BaseModel):
+    timestamp: str = Field(..., min_length=10, max_length=40)
+    occupied_slots: int = Field(..., ge=0, le=10000)
+    source_type: Literal["live", "pms", "historical"] = "live"
+
+
+class ZoneTelemetryIngestRequest(BaseModel):
+    records: list[ZoneTelemetryRecordInput] = Field(..., min_length=1, max_length=1000)
+
+
+class ZoneForecastInfo(BaseModel):
+    predicted_occupied_slots: Optional[int] = None
+    predicted_free_slots: Optional[int] = None
+    predicted_occupancy_rate: Optional[float] = None
+    availability_source: str = "Unknown"
+    data_label: str = "No zone-level telemetry yet"
+    sample_count: int = 0
+    is_crowded: bool = False
+
+
+class ParkingZoneDetailResponse(BaseModel):
+    id: int
+    lot_id: int
+    floor_id: int
+    floor_name: str
+    name: str
+    zone_code: Optional[str] = None
+    total_capacity: int
+    bookable_capacity: int
+    supported_vehicles: str
+    price_per_hour_override: Optional[float] = None
+    effective_price_per_hour: float
+    is_active: bool
+    availability_status: str
+    entrance_name: Optional[str] = None
+    exit_name: Optional[str] = None
+    walking_distance_m: Optional[int] = None
+    opening_time: Optional[str] = None
+    closing_time: Optional[str] = None
+    is_24_hours: Optional[bool] = None
+    effective_opening_time: str
+    effective_closing_time: str
+    effective_is_24_hours: bool
+    sensor_external_id: Optional[str] = None
+    pms_zone_code: Optional[str] = None
+    active_reservations_count: int = 0
+    reserved_spaces_now_or_window: int = 0
+    available_bookable_spaces: int = 0
+    is_eligible_for_request: bool = True
+    ineligible_reason: Optional[str] = None
+    is_recommended: bool = False
+    recommendation_score: Optional[float] = None
+    recommendation_reasons: list[str] = []
+    forecast: ZoneForecastInfo
+    created_at: datetime
+    updated_at: datetime
+
+
+class ParkingFloorDetailResponse(BaseModel):
+    id: int
+    lot_id: int
+    name: str
+    floor_code: Optional[str] = None
+    level_order: int
+    description: Optional[str] = None
+    entrance_gate: Optional[str] = None
+    is_active: bool
+    total_capacity: int
+    bookable_capacity: int
+    active_reservations_count: int
+    available_bookable_spaces: int
+    predicted_occupancy_rate: Optional[float] = None
+    prediction_source: str = "Unknown"
+    zones: list[ParkingZoneDetailResponse] = []
+    created_at: datetime
+    updated_at: datetime
+
+
+class ZoneAiInsightsSummary(BaseModel):
+    has_sufficient_zone_telemetry: bool = False
+    facility_forecast_occupancy_rate: Optional[float] = None
+    facility_forecast_source: str = "Unknown"
+    crowded_floors: list[str] = []
+    high_demand_zones: list[str] = []
+    less_crowded_alternatives: list[str] = []
+    summary_message: str
+
+
+class LotZonesExplorerResponse(BaseModel):
+    lot_id: int
+    lot_name: str
+    has_floors_zones: bool
+    total_floors: int
+    total_zones: int
+    active_zones: int
+    facility_capacity: int
+    facility_bookable_capacity: int
+    allocated_total_capacity: int
+    allocated_bookable_capacity: int
+    unallocated_total_capacity: int
+    unallocated_bookable_capacity: int
+    entrances: list[FacilityEntranceItem] = []
+    recommended_floor_id: Optional[int] = None
+    recommended_zone_id: Optional[int] = None
+    recommended_zone_name: Optional[str] = None
+    recommended_floor_name: Optional[str] = None
+    recommendation_reasons: list[str] = []
+    ai_insights: ZoneAiInsightsSummary
+    floors: list[ParkingFloorDetailResponse] = []
+
+
+class BookingZoneOption(BaseModel):
+    id: int
+    floor_id: int
+    floor_name: str
+    name: str
+    zone_code: Optional[str] = None
+    bookable_capacity: int
+    available_bookable_spaces: int
+    max_overlapping_reserved: int
+    effective_price_per_hour: float
+    supported_vehicles: str
+    is_active: bool
+    availability_status: str
+    walking_distance_m: Optional[int] = None
+    entrance_name: Optional[str] = None
+    is_eligible: bool
+    ineligible_reason: Optional[str] = None
+    is_recommended: bool = False
+    recommendation_reasons: list[str] = []
+    predicted_occupancy_rate: Optional[float] = None
+    prediction_source: str = "Unknown"
+
+
+class BookingFloorOption(BaseModel):
+    id: int
+    name: str
+    floor_code: Optional[str] = None
+    level_order: int
+    is_active: bool
+    available_bookable_spaces: int
+    zones: list[BookingZoneOption] = []
+
+
+BookingAvailabilityResponse.model_rebuild()
+
+
+# --- Phase 7: Razorpay Test Mode Payment Schemas ---
+
+
+class PaymentConfigResponse(BaseModel):
+    razorpay_enabled: bool
+    razorpay_key_id: Optional[str] = None
+    razorpay_mode: str
+    fallback_simulated_enabled: bool = True
+    webhook_configured: bool = False
+    currency: str = "INR"
+    test_mode_only: bool = True
+    notice: str
+
+
+class RazorpayOrderCreateRequest(BaseModel):
+    booking_id: int = Field(..., ge=1)
+
+
+class RazorpayOrderCreateResponse(BaseModel):
+    booking_id: int
+    booking_reference: str
+    order_id: str
+    amount_paise: int
+    amount_inr: float
+    currency: str
+    key_id: str
+    is_test_mode: bool = True
+    facility_name: str
+    description: str
+    customer_name: str
+    customer_email: str
+    parking_amount_inr: float
+    convenience_fee_inr: float
+    hold_expires_at: Optional[datetime] = None
+
+
+class RazorpayVerifyRequest(BaseModel):
+    booking_id: int = Field(..., ge=1)
+    razorpay_order_id: str = Field(..., min_length=6, max_length=100)
+    razorpay_payment_id: str = Field(..., min_length=6, max_length=100)
+    razorpay_signature: str = Field(..., min_length=16, max_length=255)
+
+
+class RazorpayFailRequest(BaseModel):
+    booking_id: int = Field(..., ge=1)
+    razorpay_order_id: Optional[str] = Field(None, max_length=100)
+    razorpay_payment_id: Optional[str] = Field(None, max_length=100)
+    error_code: Optional[str] = Field(None, max_length=80)
+    error_description: Optional[str] = Field(None, max_length=255)
+    release_hold: bool = False
+
+
 
 
 

@@ -1,7 +1,9 @@
 import os
 from pathlib import Path
+import threading
+from typing import Callable, TypeVar
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.orm import sessionmaker, declarative_base
+from sqlalchemy.orm import Session, sessionmaker, declarative_base
 
 DEFAULT_PG_URL = "postgresql+psycopg2://parkpulse:parkpulse_dev@localhost:5432/parkpulse"
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -55,6 +57,38 @@ if DATABASE_URL.startswith("sqlite"):
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
+SQLITE_WRITE_LOCK = threading.RLock()
+_T = TypeVar("_T")
+
+
+def run_atomic_tx(fn: Callable[[Session], _T]) -> _T:
+    if DB_ENGINE_NAME == "sqlite":
+        with SQLITE_WRITE_LOCK:
+            with engine.connect() as conn:
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+                tx_db = Session(bind=conn, expire_on_commit=False)
+                try:
+                    result = fn(tx_db)
+                    tx_db.flush()
+                    conn.commit()
+                    return result
+                except Exception:
+                    conn.rollback()
+                    raise
+                finally:
+                    tx_db.close()
+    else:
+        tx_db = SessionLocal()
+        try:
+            result = fn(tx_db)
+            tx_db.commit()
+            return result
+        except Exception:
+            tx_db.rollback()
+            raise
+        finally:
+            tx_db.close()
+
 
 def get_db():
     db = SessionLocal()
@@ -62,3 +96,4 @@ def get_db():
         yield db
     finally:
         db.close()
+

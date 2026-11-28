@@ -10,6 +10,7 @@ import {
   Coins,
   CreditCard,
   Info,
+  Layers,
   Lock,
   ShieldCheck,
   Smartphone,
@@ -29,6 +30,7 @@ import type {
   BookingAvailabilityResponse,
   BookingRecord,
   PaymentMethodType,
+  PreferenceType,
   VehicleType,
 } from '../types/parking';
 import type { SelectedLotContext } from './ParkingDetails';
@@ -40,6 +42,9 @@ interface BookingCheckoutModalProps {
   initialArrivalTime?: string | null;
   initialDurationMinutes?: number;
   initialVehicleType?: VehicleType;
+  initialFloorId?: number | null;
+  initialZoneId?: number | null;
+  initialPreference?: PreferenceType;
   onClose: () => void;
   onRequireAuth: () => void;
   onBookingConfirmed: (booking: BookingRecord) => void;
@@ -89,6 +94,9 @@ export function BookingCheckoutModal({
   initialArrivalTime,
   initialDurationMinutes = 120,
   initialVehicleType,
+  initialFloorId = null,
+  initialZoneId = null,
+  initialPreference = 'best_match',
   onClose,
   onRequireAuth,
   onBookingConfirmed,
@@ -112,6 +120,9 @@ export function BookingCheckoutModal({
   const [vehicleNumber, setVehicleNumber] = useState<string>('');
   const [spacesReserved, setSpacesReserved] = useState<number>(1);
   const [redeemPoints, setRedeemPoints] = useState<number>(0);
+  const [selectedFloorId, setSelectedFloorId] = useState<number | null>(initialFloorId);
+  const [selectedZoneId, setSelectedZoneId] = useState<number | null>(initialZoneId);
+  const [preference, setPreference] = useState<PreferenceType>(initialPreference);
 
   const [availability, setAvailability] = useState<BookingAvailabilityResponse | null>(null);
   const [availLoading, setAvailLoading] = useState<boolean>(true);
@@ -155,6 +166,9 @@ export function BookingCheckoutModal({
         vehicle_type: vehicleType,
         spaces: spacesReserved,
         redeem_points: effectiveRedeemPreview,
+        floor_id: selectedFloorId,
+        zone_id: selectedZoneId,
+        preference,
       })
         .then((res) => {
           if (active) setAvailability(res);
@@ -174,7 +188,19 @@ export function BookingCheckoutModal({
       active = false;
       clearTimeout(timer);
     };
-  }, [lot.id, startTimeInput, endTimeInput, vehicleType, spacesReserved, step, redeemPoints, authUser?.id]);
+  }, [
+    lot.id,
+    startTimeInput,
+    endTimeInput,
+    vehicleType,
+    spacesReserved,
+    step,
+    redeemPoints,
+    authUser?.id,
+    selectedFloorId,
+    selectedZoneId,
+    preference,
+  ]);
 
   // Countdown tick for temporary hold
   useEffect(() => {
@@ -217,6 +243,9 @@ export function BookingCheckoutModal({
     try {
       const hold = await createBookingHold({
         lot_id: lot.id,
+        floor_id: selectedFloorId,
+        zone_id: selectedZoneId,
+        preference,
         start_time: `${startTimeInput}:00`,
         end_time: `${endTimeInput}:00`,
         vehicle_type: vehicleType,
@@ -507,6 +536,110 @@ export function BookingCheckoutModal({
                       </div>
                     </div>
 
+                    {availability.has_floors_zones && (
+                      <div className="rounded-lg border border-slate-200 bg-white p-3.5 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 font-semibold text-[#101828]">
+                            <Layers className="h-3.5 w-3.5 text-[#008C99]" />
+                            <span>Floor &amp; Zone Allocation</span>
+                          </div>
+                          <select
+                            aria-label="Zone auto-assignment preference"
+                            value={preference}
+                            onChange={(e) => setPreference(e.target.value as PreferenceType)}
+                            className="rounded border border-slate-200 bg-[#F5F7FA] px-2 py-1 text-[11px] font-semibold text-[#101828]"
+                          >
+                            <option value="best_match">Auto Priority: Best Match</option>
+                            <option value="nearest">Auto Priority: Nearest Entrance</option>
+                            <option value="cheapest">Auto Priority: Cheapest Rate</option>
+                            <option value="best_availability">Auto Priority: Most Available</option>
+                          </select>
+                        </div>
+
+                        <div className="mt-2.5 space-y-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedFloorId(null);
+                              setSelectedZoneId(null);
+                            }}
+                            className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left transition-colors ${
+                              selectedZoneId === null
+                                ? 'border-[#00B8C8] bg-[#00D4E5]/10 text-[#101828]'
+                                : 'border-slate-200 bg-[#F5F7FA] text-slate-700 hover:bg-white'
+                            }`}
+                          >
+                            <div>
+                              <span className="font-semibold">Smart Auto-Assign Best Zone</span>
+                              {selectedZoneId === null &&
+                                availability.selected_floor_name &&
+                                availability.selected_zone_name && (
+                                  <span className="block text-[11px] text-[#008C99]">
+                                    Assigned: {availability.selected_floor_name} · {availability.selected_zone_name}
+                                  </span>
+                                )}
+                            </div>
+                            <span className="font-mono text-[11px] font-semibold">Auto</span>
+                          </button>
+
+                          {(availability.floors ?? []).map((fl) => (
+                            <div key={fl.id} className="space-y-1">
+                              <p className="pt-1 text-[11px] font-semibold text-slate-500">
+                                {fl.name} ({fl.available_bookable_spaces} bookable)
+                              </p>
+                              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                                {fl.zones.map((zn) => {
+                                  const isPicked = selectedZoneId === zn.id;
+                                  return (
+                                    <button
+                                      key={zn.id}
+                                      type="button"
+                                      disabled={!zn.is_eligible}
+                                      onClick={() => {
+                                        setSelectedFloorId(fl.id);
+                                        setSelectedZoneId(zn.id);
+                                      }}
+                                      className={`rounded-lg border px-3 py-2 text-left transition-colors ${
+                                        isPicked
+                                          ? 'border-[#101828] bg-[#101828] text-white'
+                                          : 'border-slate-200 bg-white text-[#101828] hover:border-[#00B8C8]'
+                                      } disabled:cursor-not-allowed disabled:opacity-45`}
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="font-semibold">
+                                          {zn.name}
+                                          {zn.is_recommended ? ' · Best' : ''}
+                                        </span>
+                                        <span className="font-mono text-[11px] font-semibold tabular-nums">
+                                          ₹{zn.effective_price_per_hour}/hr
+                                        </span>
+                                      </div>
+                                      <p
+                                        className={`mt-0.5 text-[11px] tabular-nums ${
+                                          isPicked ? 'text-slate-300' : 'text-slate-500'
+                                        }`}
+                                      >
+                                        {zn.available_bookable_spaces}/{zn.bookable_capacity} free
+                                        {zn.walking_distance_m !== null ? ` · ${zn.walking_distance_m}m` : ''}
+                                        {zn.predicted_occupancy_rate !== null
+                                          ? ` · ${Math.round(zn.predicted_occupancy_rate * 100)}% occ`
+                                          : ' · Forecast Unknown'}
+                                      </p>
+                                      {!zn.is_eligible && zn.ineligible_reason && (
+                                        <p className="mt-0.5 text-[10px] text-amber-700">
+                                          {zn.ineligible_reason}
+                                        </p>
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     {!availability.is_bookable && availability.unavailable_reason && (
                       <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
                         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" />
@@ -728,7 +861,11 @@ export function BookingCheckoutModal({
                       Temporary Capacity Hold Active · Ref {activeHold.booking_reference}
                     </p>
                     <p className="mt-0.5 text-xs text-slate-600">
-                      {activeHold.spaces_reserved} {activeHold.spaces_reserved > 1 ? 'spaces' : 'space'} locked exclusively for you while completing checkout.
+                      {activeHold.spaces_reserved} {activeHold.spaces_reserved > 1 ? 'spaces' : 'space'} locked exclusively for you while completing checkout
+                      {activeHold.floor_name && activeHold.zone_name
+                        ? ` · ${activeHold.floor_name} — ${activeHold.zone_name}`
+                        : ''}
+                      .
                     </p>
                   </div>
                   <div className="rounded-lg bg-[#101828] px-3 py-1.5 text-center text-white">
@@ -1002,6 +1139,19 @@ export function BookingCheckoutModal({
                         {activeHold.vehicle_number ? ` (${activeHold.vehicle_number})` : ''}
                       </p>
                     </div>
+                    {activeHold.floor_name && activeHold.zone_name && (
+                      <div>
+                        <span className="text-slate-500">Allocated Floor &amp; Zone</span>
+                        <p className="font-semibold text-[#101828]">
+                          {activeHold.floor_name} · {activeHold.zone_name}
+                          {activeHold.allocation_mode === 'auto_zone'
+                            ? ' (Smart Auto-Assigned)'
+                            : activeHold.allocation_mode === 'selected_zone'
+                              ? ' (Selected)'
+                              : ''}
+                        </p>
+                      </div>
+                    )}
                     <div>
                       <span className="text-slate-500">Free Cancellation Until</span>
                       <p className="font-mono font-semibold text-[#008C99]">

@@ -40,9 +40,10 @@ from backend.bookings import (
     list_owner_ledger,
     mark_owner_no_show,
     process_booking_payment,
+    validate_booking_window,
     verify_owner_qr_booking,
 )
-from backend.database import DATA_DIR, DB_ENGINE_NAME, SessionLocal, engine, get_db, Base
+from backend.database import DATA_DIR, DB_ENGINE_NAME, SessionLocal, engine, get_db, Base, run_atomic_tx
 from backend.discovery import run_discovery
 from backend.geocoding import InvalidDestinationError
 from backend.loyalty import (
@@ -58,7 +59,15 @@ from backend.ml import (
     inspect_historical_dataset,
     predict_for_lot,
 )
-from backend.models import HistoricalOccupancy, OccupancyRecord, ParkingLot, Search, User
+from backend.models import (
+    HistoricalOccupancy,
+    OccupancyRecord,
+    ParkingFloor,
+    ParkingLot,
+    ParkingZone,
+    Search,
+    User,
+)
 from backend.pipeline import run_data_pipeline
 from backend.schemas import (
     AuthResponse,
@@ -73,7 +82,9 @@ from backend.schemas import (
     DashboardMetricsResponse,
     DiscoverResponse,
     DriverBookingsListResponse,
+    FacilityEntrancesUpdateRequest,
     LoginRequest,
+    LotZonesExplorerResponse,
     LoyaltyPolicySummary,
     OwnerBookingCancelRequest,
     OwnerBookingStats,
@@ -89,7 +100,11 @@ from backend.schemas import (
     OwnerQrVerifyRequest,
     OwnerQrVerifyResponse,
     OwnerRetentionResponse,
+    ParkingFloorCreate,
+    ParkingFloorUpdate,
     ParkingLotResponse,
+    ParkingZoneCreate,
+    ParkingZoneUpdate,
     PipelineRunResponse,
     PipelineStatusResponse,
     PredictResponse,
@@ -98,8 +113,26 @@ from backend.schemas import (
     SearchResponse,
     SessionResponse,
     UserPublic,
+    ZoneAvailabilityToggleRequest,
+    ZoneTelemetryIngestRequest,
 )
 from backend.seed import seed_greater_noida_data
+from backend.zones import (
+    check_lot_capacity_reduction_allowed,
+    create_owner_floor,
+    create_owner_zone,
+    delete_owner_floor,
+    delete_owner_zone,
+    evaluate_facility_zones,
+    get_owner_facility_structure,
+    ingest_zone_telemetry,
+    parse_lot_entrances,
+    serialize_explorer_response,
+    toggle_owner_zone_availability,
+    update_owner_facility_entrances,
+    update_owner_floor,
+    update_owner_zone,
+)
 
 
 def _ensure_schema_upgrades() -> None:
@@ -121,6 +154,8 @@ def _ensure_schema_upgrades() -> None:
         statements.append(
             f"ALTER TABLE parking_lots ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT {bool_default}"
         )
+    if "entrances_json" not in existing_cols:
+        statements.append("ALTER TABLE parking_lots ADD COLUMN entrances_json TEXT")
     if statements:
         with engine.begin() as conn:
             for stmt in statements:
@@ -194,6 +229,22 @@ def _ensure_schema_upgrades() -> None:
             booking_stmts.append("ALTER TABLE bookings ADD COLUMN points_discount_inr FLOAT NOT NULL DEFAULT 0.0")
         if "points_earned" not in booking_cols:
             booking_stmts.append("ALTER TABLE bookings ADD COLUMN points_earned INTEGER NOT NULL DEFAULT 0")
+        if "floor_id" not in booking_cols:
+            booking_stmts.append(
+                "ALTER TABLE bookings ADD COLUMN floor_id INTEGER REFERENCES parking_floors(id) ON DELETE SET NULL"
+            )
+        if "zone_id" not in booking_cols:
+            booking_stmts.append(
+                "ALTER TABLE bookings ADD COLUMN zone_id INTEGER REFERENCES parking_zones(id) ON DELETE SET NULL"
+            )
+        if "floor_name_snapshot" not in booking_cols:
+            booking_stmts.append("ALTER TABLE bookings ADD COLUMN floor_name_snapshot VARCHAR(120)")
+        if "zone_name_snapshot" not in booking_cols:
+            booking_stmts.append("ALTER TABLE bookings ADD COLUMN zone_name_snapshot VARCHAR(120)")
+        if "allocation_mode" not in booking_cols:
+            booking_stmts.append(
+                "ALTER TABLE bookings ADD COLUMN allocation_mode VARCHAR(32) NOT NULL DEFAULT 'facility_general'"
+            )
         with engine.begin() as conn:
             for stmt in booking_stmts:
                 conn.execute(text(stmt))
@@ -201,6 +252,18 @@ def _ensure_schema_upgrades() -> None:
                 text(
                     "UPDATE bookings SET base_parking_amount_inr = parking_amount_inr "
                     "WHERE base_parking_amount_inr = 0.0 AND parking_amount_inr > 0.0"
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE bookings SET allocation_mode = 'facility_general' "
+                    "WHERE allocation_mode IS NULL OR TRIM(allocation_mode) = ''"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_bookings_zone_status_window "
+                    "ON bookings(zone_id, status, start_time, end_time)"
                 )
             )
 
@@ -459,6 +522,19 @@ def get_parking_lot(lot_id: int, db: Session = Depends(get_db)):
     )
     recent_history = list(reversed(recent_history))
 
+    floors_count = (
+        db.query(func.count(ParkingFloor.id))
+        .filter(ParkingFloor.lot_id == lot_id)
+        .scalar()
+        or 0
+    )
+    zones_count = (
+        db.query(func.count(ParkingZone.id))
+        .filter(ParkingZone.lot_id == lot_id)
+        .scalar()
+        or 0
+    )
+
     return {
         "lot": {
             "id": lot.id,
@@ -475,6 +551,9 @@ def get_parking_lot(lot_id: int, db: Session = Depends(get_db)):
             "opening_time": lot.opening_time,
             "closing_time": lot.closing_time,
             "is_24_hours": lot.is_24_hours,
+            "floors_count": int(floors_count),
+            "zones_count": int(zones_count),
+            "entrances": [e.model_dump() for e in parse_lot_entrances(lot)],
         },
         "availability_source": "Baseline" if recent_history else "Unknown",
         "data_label": "Simulated data",
@@ -760,6 +839,38 @@ def _get_owned_lot_or_error(db: Session, lot_id: int, owner_id: int) -> ParkingL
     return lot
 
 
+def _serialize_owner_facilities(
+    db: Session,
+    facilities: list[ParkingLot],
+) -> tuple[list[OwnerFacilityResponse], int, int]:
+    lot_ids = [item.id for item in facilities]
+    floor_counts: dict[int, int] = {}
+    zone_counts: dict[int, int] = {}
+    if lot_ids:
+        floor_counts = {
+            int(lid): int(cnt or 0)
+            for lid, cnt in db.query(ParkingFloor.lot_id, func.count(ParkingFloor.id))
+            .filter(ParkingFloor.lot_id.in_(lot_ids))
+            .group_by(ParkingFloor.lot_id)
+            .all()
+        }
+        zone_counts = {
+            int(lid): int(cnt or 0)
+            for lid, cnt in db.query(ParkingZone.lot_id, func.count(ParkingZone.id))
+            .filter(ParkingZone.lot_id.in_(lot_ids))
+            .group_by(ParkingZone.lot_id)
+            .all()
+        }
+
+    serialized: list[OwnerFacilityResponse] = []
+    for item in facilities:
+        base = OwnerFacilityResponse.model_validate(item)
+        base.floors_count = floor_counts.get(item.id, 0)
+        base.zones_count = zone_counts.get(item.id, 0)
+        serialized.append(base)
+    return serialized, sum(floor_counts.values()), sum(zone_counts.values())
+
+
 @app.get("/api/owner/dashboard", response_model=OwnerDashboardResponse)
 def get_owner_dashboard(
     owner: User = Depends(require_owner_user),
@@ -776,6 +887,7 @@ def get_owner_dashboard(
     inactive_facilities = total_facilities - active_facilities
     total_capacity = sum(int(item.capacity) for item in facilities)
     total_bookable = sum(int(item.bookable_capacity) for item in facilities)
+    serialized_facilities, total_floors, total_zones = _serialize_owner_facilities(db, facilities)
 
     booking_stats_dict = get_owner_dashboard_booking_stats(db, owner.id)
 
@@ -785,12 +897,14 @@ def get_owner_dashboard(
         inactive_facilities=inactive_facilities,
         total_capacity=total_capacity,
         total_bookable_capacity=total_bookable,
+        total_floors=total_floors,
+        total_zones=total_zones,
         booking_stats=OwnerBookingStats(**booking_stats_dict),
     )
     return OwnerDashboardResponse(
         owner=UserPublic.model_validate(owner),
         summary=summary,
-        facilities=[OwnerFacilityResponse.model_validate(item) for item in facilities],
+        facilities=serialized_facilities,
     )
 
 
@@ -805,7 +919,8 @@ def list_owner_facilities(
         .order_by(ParkingLot.created_at.desc(), ParkingLot.id.desc())
         .all()
     )
-    return [OwnerFacilityResponse.model_validate(item) for item in facilities]
+    serialized_facilities, _tf, _tz = _serialize_owner_facilities(db, facilities)
+    return serialized_facilities
 
 
 @app.post("/api/owner/facilities", response_model=OwnerFacilityResponse, status_code=201)
@@ -864,46 +979,51 @@ def update_owner_facility(
     lot_id: int,
     payload: OwnerFacilityUpdate,
     owner: User = Depends(require_owner_user),
-    db: Session = Depends(get_db),
 ):
-    lot = _get_owned_lot_or_error(db, lot_id, owner.id)
     try:
         payload.validate_business_rules()
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    duplicate = (
-        db.query(ParkingLot)
-        .filter(
-            func.lower(ParkingLot.name) == payload.name.lower(),
-            ParkingLot.id != lot_id,
+    def _tx(tx_db: Session) -> OwnerFacilityResponse:
+        lot = _get_owned_lot_or_error(tx_db, lot_id, owner.id)
+        duplicate = (
+            tx_db.query(ParkingLot)
+            .filter(
+                func.lower(ParkingLot.name) == payload.name.lower(),
+                ParkingLot.id != lot_id,
+            )
+            .first()
         )
-        .first()
-    )
-    if duplicate:
-        raise HTTPException(
-            status_code=409,
-            detail="Another parking facility already uses this name.",
-        )
+        if duplicate:
+            raise HTTPException(
+                status_code=409,
+                detail="Another parking facility already uses this name.",
+            )
 
-    lot.name = payload.name
-    lot.address = payload.address
-    lot.area = payload.area
-    lot.lot_type = payload.lot_type
-    lot.latitude = round(float(payload.latitude), 6)
-    lot.longitude = round(float(payload.longitude), 6)
-    lot.capacity = payload.capacity
-    lot.bookable_capacity = payload.bookable_capacity
-    lot.price_per_hour = round(float(payload.price_per_hour), 2)
-    lot.supported_vehicles = payload.supported_vehicles
-    lot.is_24_hours = payload.is_24_hours
-    lot.opening_time = "00:00" if payload.is_24_hours else payload.opening_time
-    lot.closing_time = "24:00" if payload.is_24_hours else payload.closing_time
-    lot.is_active = payload.is_active
+        check_lot_capacity_reduction_allowed(tx_db, lot, payload.capacity, payload.bookable_capacity)
 
-    db.commit()
-    db.refresh(lot)
-    return OwnerFacilityResponse.model_validate(lot)
+        lot.name = payload.name
+        lot.address = payload.address
+        lot.area = payload.area
+        lot.lot_type = payload.lot_type
+        lot.latitude = round(float(payload.latitude), 6)
+        lot.longitude = round(float(payload.longitude), 6)
+        lot.capacity = payload.capacity
+        lot.bookable_capacity = payload.bookable_capacity
+        lot.price_per_hour = round(float(payload.price_per_hour), 2)
+        lot.supported_vehicles = payload.supported_vehicles
+        lot.is_24_hours = payload.is_24_hours
+        lot.opening_time = "00:00" if payload.is_24_hours else payload.opening_time
+        lot.closing_time = "24:00" if payload.is_24_hours else payload.closing_time
+        lot.is_active = payload.is_active
+
+        tx_db.flush()
+        tx_db.refresh(lot)
+        serialized, _tf, _tz = _serialize_owner_facilities(tx_db, [lot])
+        return serialized[0]
+
+    return run_atomic_tx(_tx)
 
 
 @app.patch("/api/owner/facilities/{lot_id}/status", response_model=OwnerFacilityResponse)
@@ -936,6 +1056,9 @@ def check_booking_availability_endpoint(
     vehicle_type: str = Query("car"),
     spaces: int = Query(1, ge=1, le=20),
     redeem_points: int = Query(0, ge=0, le=100000),
+    floor_id: Optional[int] = Query(None, ge=1),
+    zone_id: Optional[int] = Query(None, ge=1),
+    preference: str = Query("best_match"),
     current_user: Optional[User] = Depends(get_current_user_optional),
     db: Session = Depends(get_db),
 ):
@@ -948,6 +1071,9 @@ def check_booking_availability_endpoint(
         spaces_requested=spaces,
         user=current_user,
         redeem_points=redeem_points,
+        floor_id=floor_id,
+        zone_id=zone_id,
+        preference=preference,
     )
 
 
@@ -1088,6 +1214,145 @@ def get_owner_retention_endpoint(
     db: Session = Depends(get_db),
 ):
     return get_owner_retention_analytics(db, owner)
+
+
+# --- Phase 6: Multi-Level Floors, Zones, Smart Recommendations & Zone Telemetry ---
+
+
+@app.get("/api/lots/{lot_id}/zones", response_model=LotZonesExplorerResponse)
+def get_lot_zones_explorer_endpoint(
+    lot_id: int,
+    start_time: Optional[str] = Query(None, min_length=10, max_length=40),
+    end_time: Optional[str] = Query(None, min_length=10, max_length=40),
+    vehicle_type: str = Query("car"),
+    spaces: int = Query(1, ge=1, le=20),
+    preference: str = Query("best_match"),
+    entrance: Optional[str] = Query(None, max_length=120),
+    db: Session = Depends(get_db),
+):
+    lot = db.query(ParkingLot).filter(ParkingLot.id == lot_id).first()
+    if not lot:
+        raise HTTPException(status_code=404, detail=f"Parking facility #{lot_id} was not found.")
+
+    vt = vehicle_type.strip().lower()
+    if vt not in {"car", "bike", "all"}:
+        raise HTTPException(status_code=422, detail="vehicle_type must be 'car', 'bike', or 'all'.")
+    pref = preference.strip().lower()
+    if pref not in {"best_match", "cheapest", "nearest", "best_availability"}:
+        raise HTTPException(
+            status_code=422,
+            detail="preference must be one of: best_match, cheapest, nearest, best_availability.",
+        )
+
+    start_dt: Optional[datetime] = None
+    end_dt: Optional[datetime] = None
+    if start_time or end_time:
+        if not (start_time and end_time):
+            raise HTTPException(
+                status_code=422,
+                detail="Provide both start_time and end_time when checking zone window availability.",
+            )
+        start_dt, end_dt, _dur = validate_booking_window(start_time, end_time)
+
+    evaluated = evaluate_facility_zones(
+        db,
+        lot,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        vehicle_type=vt,
+        spaces=spaces,
+        preference=pref,
+        entrance=entrance,
+    )
+    return serialize_explorer_response(evaluated)
+
+
+@app.get("/api/owner/facilities/{lot_id}/structure", response_model=LotZonesExplorerResponse)
+def get_owner_facility_structure_endpoint(
+    lot_id: int,
+    owner: User = Depends(require_owner_user),
+    db: Session = Depends(get_db),
+):
+    return get_owner_facility_structure(db, owner, lot_id)
+
+
+@app.put("/api/owner/facilities/{lot_id}/entrances", response_model=LotZonesExplorerResponse)
+def update_owner_facility_entrances_endpoint(
+    lot_id: int,
+    payload: FacilityEntrancesUpdateRequest,
+    owner: User = Depends(require_owner_user),
+):
+    return update_owner_facility_entrances(owner, lot_id, payload)
+
+
+@app.post("/api/owner/facilities/{lot_id}/floors", response_model=LotZonesExplorerResponse, status_code=201)
+def create_owner_floor_endpoint(
+    lot_id: int,
+    payload: ParkingFloorCreate,
+    owner: User = Depends(require_owner_user),
+):
+    return create_owner_floor(owner, lot_id, payload)
+
+
+@app.put("/api/owner/floors/{floor_id}", response_model=LotZonesExplorerResponse)
+def update_owner_floor_endpoint(
+    floor_id: int,
+    payload: ParkingFloorUpdate,
+    owner: User = Depends(require_owner_user),
+):
+    return update_owner_floor(owner, floor_id, payload)
+
+
+@app.delete("/api/owner/floors/{floor_id}", response_model=LotZonesExplorerResponse)
+def delete_owner_floor_endpoint(
+    floor_id: int,
+    owner: User = Depends(require_owner_user),
+):
+    return delete_owner_floor(owner, floor_id)
+
+
+@app.post("/api/owner/floors/{floor_id}/zones", response_model=LotZonesExplorerResponse, status_code=201)
+def create_owner_zone_endpoint(
+    floor_id: int,
+    payload: ParkingZoneCreate,
+    owner: User = Depends(require_owner_user),
+):
+    return create_owner_zone(owner, floor_id, payload)
+
+
+@app.put("/api/owner/zones/{zone_id}", response_model=LotZonesExplorerResponse)
+def update_owner_zone_endpoint(
+    zone_id: int,
+    payload: ParkingZoneUpdate,
+    owner: User = Depends(require_owner_user),
+):
+    return update_owner_zone(owner, zone_id, payload)
+
+
+@app.patch("/api/owner/zones/{zone_id}/availability", response_model=LotZonesExplorerResponse)
+def toggle_owner_zone_availability_endpoint(
+    zone_id: int,
+    payload: ZoneAvailabilityToggleRequest,
+    owner: User = Depends(require_owner_user),
+):
+    return toggle_owner_zone_availability(owner, zone_id, payload)
+
+
+@app.delete("/api/owner/zones/{zone_id}", response_model=LotZonesExplorerResponse)
+def delete_owner_zone_endpoint(
+    zone_id: int,
+    owner: User = Depends(require_owner_user),
+):
+    return delete_owner_zone(owner, zone_id)
+
+
+@app.post("/api/owner/zones/{zone_id}/telemetry")
+def ingest_zone_telemetry_endpoint(
+    zone_id: int,
+    payload: ZoneTelemetryIngestRequest,
+    owner: User = Depends(require_owner_user),
+):
+    return ingest_zone_telemetry(owner, zone_id, payload)
 
 
 # Serve built Vite SPA in production when dist/ exists

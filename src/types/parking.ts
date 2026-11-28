@@ -72,6 +72,9 @@ export interface LotDetailResponse {
     | 'latest_timestamp'
   > & {
     bookable_capacity?: number;
+    floors_count?: number;
+    zones_count?: number;
+    entrances?: FacilityEntranceItem[];
   };
   availability_source: 'Live' | 'Predicted' | 'Baseline' | 'Unknown';
   data_label: string;
@@ -146,6 +149,8 @@ export interface DiscoverLotItem {
   high_uncertainty?: boolean;
   uncertainty_warning?: string | null;
   score?: number | null;
+  floors_count?: number;
+  zones_count?: number;
 }
 
 export interface DiscoverResponse {
@@ -349,6 +354,8 @@ export interface OwnerFacility {
   closing_time: string;
   is_24_hours: boolean;
   is_active: boolean;
+  floors_count?: number;
+  zones_count?: number;
   created_at: string;
 }
 
@@ -387,6 +394,8 @@ export interface OwnerDashboardSummary {
   inactive_facilities: number;
   total_capacity: number;
   total_bookable_capacity: number;
+  total_floors?: number;
+  total_zones?: number;
   booking_stats: OwnerBookingStats;
 }
 
@@ -484,10 +493,22 @@ export interface BookingAvailabilityResponse {
   free_cancellation_deadline: string;
   cancellation_policy: CancellationPolicySummary;
   inventory_source: string;
+  has_floors_zones?: boolean;
+  allocation_mode?: string;
+  selected_floor_id?: number | null;
+  selected_zone_id?: number | null;
+  selected_floor_name?: string | null;
+  selected_zone_name?: string | null;
+  recommended_floor_id?: number | null;
+  recommended_zone_id?: number | null;
+  floors?: BookingFloorOption[];
 }
 
 export interface BookingHoldPayload {
   lot_id: number;
+  floor_id?: number | null;
+  zone_id?: number | null;
+  preference?: PreferenceType;
   start_time: string;
   end_time: string;
   vehicle_type: VehicleType;
@@ -528,6 +549,11 @@ export interface BookingRecord {
   lot_name: string;
   lot_address: string;
   lot_area: string;
+  floor_id?: number | null;
+  zone_id?: number | null;
+  floor_name?: string | null;
+  zone_name?: string | null;
+  allocation_mode?: string;
   vehicle_type: string;
   vehicle_number: string | null;
   spaces_reserved: number;
@@ -730,6 +756,193 @@ export interface OwnerRetentionResponse {
   top_repeat_facilities: OwnerRetentionFacilityRow[];
   empty_state_message: string;
 }
+
+// --- Phase 6: Multi-Level Floors, Zones, Smart Recommendations & Telemetry ---
+
+export type ZoneAvailabilityStatus = 'available' | 'temporarily_unavailable' | 'maintenance';
+export type FacilityEntranceGateType = 'entry' | 'exit' | 'entry_exit';
+
+export interface FacilityEntranceItem {
+  name: string;
+  gate_type: FacilityEntranceGateType;
+  notes?: string | null;
+}
+
+export interface ZoneForecastInfo {
+  predicted_occupied_slots: number | null;
+  predicted_free_slots: number | null;
+  predicted_occupancy_rate: number | null;
+  availability_source: 'Predicted' | 'Baseline' | 'Unknown' | string;
+  data_label: string;
+  sample_count: number;
+  is_crowded: boolean;
+}
+
+export interface ParkingZoneDetail {
+  id: number;
+  lot_id: number;
+  floor_id: number;
+  floor_name: string;
+  name: string;
+  zone_code: string | null;
+  total_capacity: number;
+  bookable_capacity: number;
+  supported_vehicles: SupportedVehicles | string;
+  price_per_hour_override: number | null;
+  effective_price_per_hour: number;
+  is_active: boolean;
+  availability_status: ZoneAvailabilityStatus | string;
+  entrance_name: string | null;
+  exit_name: string | null;
+  walking_distance_m: number | null;
+  opening_time: string | null;
+  closing_time: string | null;
+  is_24_hours: boolean | null;
+  effective_opening_time: string;
+  effective_closing_time: string;
+  effective_is_24_hours: boolean;
+  sensor_external_id: string | null;
+  pms_zone_code: string | null;
+  active_reservations_count: number;
+  reserved_spaces_now_or_window: number;
+  available_bookable_spaces: number;
+  is_eligible_for_request: boolean;
+  ineligible_reason: string | null;
+  is_recommended: boolean;
+  recommendation_score: number | null;
+  recommendation_reasons: string[];
+  forecast: ZoneForecastInfo;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ParkingFloorDetail {
+  id: number;
+  lot_id: number;
+  name: string;
+  floor_code: string | null;
+  level_order: number;
+  description: string | null;
+  entrance_gate: string | null;
+  is_active: boolean;
+  total_capacity: number;
+  bookable_capacity: number;
+  active_reservations_count: number;
+  available_bookable_spaces: number;
+  predicted_occupancy_rate: number | null;
+  prediction_source: string;
+  zones: ParkingZoneDetail[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ZoneAiInsightsSummary {
+  has_sufficient_zone_telemetry: boolean;
+  facility_forecast_occupancy_rate: number | null;
+  facility_forecast_source: string;
+  crowded_floors: string[];
+  high_demand_zones: string[];
+  less_crowded_alternatives: string[];
+  summary_message: string;
+}
+
+export interface LotZonesExplorerResponse {
+  lot_id: number;
+  lot_name: string;
+  has_floors_zones: boolean;
+  total_floors: number;
+  total_zones: number;
+  active_zones: number;
+  facility_capacity: number;
+  facility_bookable_capacity: number;
+  allocated_total_capacity: number;
+  allocated_bookable_capacity: number;
+  unallocated_total_capacity: number;
+  unallocated_bookable_capacity: number;
+  entrances: FacilityEntranceItem[];
+  recommended_floor_id: number | null;
+  recommended_zone_id: number | null;
+  recommended_zone_name: string | null;
+  recommended_floor_name: string | null;
+  recommendation_reasons: string[];
+  ai_insights: ZoneAiInsightsSummary;
+  floors: ParkingFloorDetail[];
+}
+
+export interface BookingZoneOption {
+  id: number;
+  floor_id: number;
+  floor_name: string;
+  name: string;
+  zone_code: string | null;
+  bookable_capacity: number;
+  available_bookable_spaces: number;
+  max_overlapping_reserved: number;
+  effective_price_per_hour: number;
+  supported_vehicles: string;
+  is_active: boolean;
+  availability_status: string;
+  walking_distance_m: number | null;
+  entrance_name: string | null;
+  is_eligible: boolean;
+  ineligible_reason: string | null;
+  is_recommended: boolean;
+  recommendation_reasons: string[];
+  predicted_occupancy_rate: number | null;
+  prediction_source: string;
+}
+
+export interface BookingFloorOption {
+  id: number;
+  name: string;
+  floor_code: string | null;
+  level_order: number;
+  is_active: boolean;
+  available_bookable_spaces: number;
+  zones: BookingZoneOption[];
+}
+
+export interface ParkingFloorPayload {
+  name: string;
+  floor_code?: string | null;
+  level_order: number;
+  description?: string | null;
+  entrance_gate?: string | null;
+  is_active: boolean;
+}
+
+export interface ParkingZonePayload {
+  name: string;
+  zone_code?: string | null;
+  total_capacity: number;
+  bookable_capacity: number;
+  supported_vehicles: SupportedVehicles;
+  price_per_hour_override?: number | null;
+  is_active: boolean;
+  availability_status: ZoneAvailabilityStatus;
+  entrance_name?: string | null;
+  exit_name?: string | null;
+  walking_distance_m?: number | null;
+  opening_time?: string | null;
+  closing_time?: string | null;
+  is_24_hours?: boolean | null;
+  sensor_external_id?: string | null;
+  pms_zone_code?: string | null;
+}
+
+export interface ZoneTelemetryRecordPayload {
+  timestamp: string;
+  occupied_slots: number;
+  source_type: 'live' | 'pms' | 'historical';
+}
+
+export interface ZoneTelemetryIngestResponse {
+  zone_id: number;
+  lot_id: number;
+  records_processed: number;
+  total_zone_telemetry_samples: number;
+}
+
 
 
 

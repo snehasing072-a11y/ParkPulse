@@ -397,6 +397,11 @@ export function OwnerBookingsPanel({
                     <p className="font-semibold capitalize">{qrResult.booking.status}</p>
                   </div>
                 </div>
+                {qrResult.booking.floor_name && qrResult.booking.zone_name && (
+                  <p className="mt-2 font-semibold text-emerald-900">
+                    Assigned Location: {qrResult.booking.floor_name} · {qrResult.booking.zone_name}
+                  </p>
+                )}
               </div>
             </div>
           </div>
@@ -506,6 +511,11 @@ export function OwnerBookingsPanel({
                       <td className="px-6 py-3.5">
                         <p className="font-mono font-bold text-[#101828]">{b.booking_reference}</p>
                         <p className="mt-0.5 text-slate-500">{b.lot_name}</p>
+                        {b.floor_name && b.zone_name && (
+                          <p className="mt-0.5 text-[11px] font-semibold text-[#008C99]">
+                            {b.floor_name} · {b.zone_name}
+                          </p>
+                        )}
                       </td>
                       <td className="px-4 py-3.5">
                         <p className="font-semibold text-[#101828]">{b.customer_name ?? 'Driver'}</p>

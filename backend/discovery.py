@@ -2,11 +2,12 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from fastapi import HTTPException
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.geocoding import InvalidDestinationError, geocode_destination, haversine_meters
 from backend.ml import ensure_models_loaded, predict_for_lot
-from backend.models import ParkingLot, Search
+from backend.models import ParkingFloor, ParkingLot, ParkingZone, Search
 
 VALID_VEHICLES = {"car", "bike", "all"}
 VALID_PREFERENCES = {"best_match", "cheapest", "nearest", "best_availability"}
@@ -182,6 +183,17 @@ def run_discovery(
     )
     ml_artifacts = ensure_models_loaded(db)
 
+    floor_counts = dict(
+        db.query(ParkingFloor.lot_id, func.count(ParkingFloor.id))
+        .group_by(ParkingFloor.lot_id)
+        .all()
+    )
+    zone_counts = dict(
+        db.query(ParkingZone.lot_id, func.count(ParkingZone.id))
+        .group_by(ParkingZone.lot_id)
+        .all()
+    )
+
     excluded_vehicle_count = 0
     excluded_closed_count = 0
     excluded_availability_count = 0
@@ -253,6 +265,8 @@ def run_discovery(
                 "upper_bound_free_slots": pred["upper_bound_free_slots"],
                 "high_uncertainty": pred["high_uncertainty"],
                 "uncertainty_warning": pred["uncertainty_warning"],
+                "floors_count": int(floor_counts.get(lot.id, 0) or 0),
+                "zones_count": int(zone_counts.get(lot.id, 0) or 0),
             }
         )
 

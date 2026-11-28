@@ -4,6 +4,7 @@ import {
   Building2,
   CalendarClock,
   Edit3,
+  Layers,
   Plus,
   RefreshCw,
   Search,
@@ -24,6 +25,7 @@ import type {
 import { AuthView } from './AuthView';
 import { FacilityFormModal } from './FacilityFormModal';
 import { OwnerBookingsPanel } from './OwnerBookingsPanel';
+import { OwnerFloorsZonesPanel } from './OwnerFloorsZonesPanel';
 
 interface OwnerDashboardProps {
   authUser: AuthUser | null;
@@ -48,8 +50,9 @@ export function OwnerDashboard({
   const [error, setError] = useState<string | null>(null);
 
   const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<
-    'facilities' | 'reservations' | 'ledger'
+    'facilities' | 'floors' | 'reservations' | 'ledger'
   >('facilities');
+  const [selectedFloorLotId, setSelectedFloorLotId] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [modalOpen, setModalOpen] = useState(false);
@@ -236,7 +239,7 @@ export function OwnerDashboard({
           </p>
           <p className="mt-1.5 text-xs tabular-nums text-slate-500">
             {summary
-              ? `${summary.active_facilities} active · ${summary.inactive_facilities} inactive`
+              ? `${summary.active_facilities} active · ${summary.inactive_facilities} inactive · ${summary.total_floors ?? 0} floors · ${summary.total_zones ?? 0} zones`
               : 'Loading facility counts'}
           </p>
         </div>
@@ -281,6 +284,7 @@ export function OwnerDashboard({
         {(
           [
             ['facilities', 'Facilities'],
+            ['floors', 'Floors & Zones'],
             ['reservations', 'Reservations & QR Gate'],
             ['ledger', 'Revenue Ledger'],
           ] as const
@@ -300,7 +304,17 @@ export function OwnerDashboard({
         ))}
       </div>
 
-      {activeWorkspaceTab !== 'facilities' ? (
+      {activeWorkspaceTab === 'floors' ? (
+        <OwnerFloorsZonesPanel
+          facilities={dashboard?.facilities ?? []}
+          selectedLotId={selectedFloorLotId}
+          onSelectLotId={(id) => setSelectedFloorLotId(id)}
+          onStructureChanged={() => {
+            loadDashboard();
+            onFacilitiesChanged?.();
+          }}
+        />
+      ) : activeWorkspaceTab !== 'facilities' ? (
         <OwnerBookingsPanel
           mode={activeWorkspaceTab}
           facilities={dashboard?.facilities ?? []}
@@ -406,6 +420,9 @@ export function OwnerDashboard({
                       <p className="font-semibold text-[#101828]">{lot.name}</p>
                       <p className="mt-0.5 text-xs text-slate-500">
                         {lot.area} · {lot.address}
+                        {(lot.floors_count ?? 0) > 0
+                          ? ` · ${lot.floors_count} ${lot.floors_count === 1 ? 'floor' : 'floors'}, ${lot.zones_count ?? 0} zones`
+                          : ' · Single general pool'}
                       </p>
                     </td>
                     <td className="px-4 py-3.5 text-xs text-slate-600">
@@ -448,6 +465,17 @@ export function OwnerDashboard({
                     </td>
                     <td className="px-6 py-3.5 text-right">
                       <div className="inline-flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedFloorLotId(lot.id);
+                            setActiveWorkspaceTab('floors');
+                          }}
+                          className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-[#008C99] hover:border-[#00B8C8] hover:bg-[#F5F7FA]"
+                        >
+                          <Layers className="h-3 w-3" />
+                          Floors
+                        </button>
                         <button
                           type="button"
                           onClick={() => {

@@ -85,6 +85,7 @@ function createSchema() {
       closing_time TEXT NOT NULL,
       is_24_hours INTEGER NOT NULL DEFAULT 0,
       is_active INTEGER NOT NULL DEFAULT 1,
+      entrances_json TEXT,
       created_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS occupancy_records (
@@ -178,6 +179,11 @@ function createSchema() {
       booking_reference TEXT NOT NULL UNIQUE,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       lot_id INTEGER NOT NULL REFERENCES parking_lots(id) ON DELETE CASCADE,
+      floor_id INTEGER REFERENCES parking_floors(id) ON DELETE SET NULL,
+      zone_id INTEGER REFERENCES parking_zones(id) ON DELETE SET NULL,
+      floor_name_snapshot TEXT,
+      zone_name_snapshot TEXT,
+      allocation_mode TEXT NOT NULL DEFAULT 'facility_general',
       vehicle_type TEXT NOT NULL,
       vehicle_number TEXT,
       spaces_reserved INTEGER NOT NULL,
@@ -213,6 +219,7 @@ function createSchema() {
     );
     CREATE INDEX IF NOT EXISTS ix_bookings_user_id ON bookings(user_id);
     CREATE INDEX IF NOT EXISTS ix_bookings_lot_status_window ON bookings(lot_id, status, start_time, end_time);
+    CREATE INDEX IF NOT EXISTS ix_bookings_zone_status_window ON bookings(zone_id, status, start_time, end_time);
     CREATE INDEX IF NOT EXISTS ix_bookings_hold_expires_at ON bookings(hold_expires_at);
     CREATE TABLE IF NOT EXISTS payment_transactions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -276,6 +283,64 @@ function createSchema() {
     );
     CREATE INDEX IF NOT EXISTS ix_loyalty_tx_user_id ON loyalty_transactions(user_id);
     CREATE INDEX IF NOT EXISTS ix_loyalty_tx_booking_id ON loyalty_transactions(booking_id);
+    CREATE TABLE IF NOT EXISTS parking_floors (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      lot_id INTEGER NOT NULL REFERENCES parking_lots(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      floor_code TEXT,
+      level_order INTEGER NOT NULL DEFAULT 0,
+      description TEXT,
+      entrance_gate TEXT,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(lot_id, name)
+    );
+    CREATE INDEX IF NOT EXISTS ix_parking_floors_lot_order ON parking_floors(lot_id, level_order);
+    CREATE TABLE IF NOT EXISTS parking_zones (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      lot_id INTEGER NOT NULL REFERENCES parking_lots(id) ON DELETE CASCADE,
+      floor_id INTEGER NOT NULL REFERENCES parking_floors(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      zone_code TEXT,
+      total_capacity INTEGER NOT NULL,
+      bookable_capacity INTEGER NOT NULL DEFAULT 0,
+      supported_vehicles TEXT NOT NULL DEFAULT 'both',
+      price_per_hour_override REAL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      availability_status TEXT NOT NULL DEFAULT 'available',
+      entrance_name TEXT,
+      exit_name TEXT,
+      walking_distance_m INTEGER,
+      opening_time TEXT,
+      closing_time TEXT,
+      is_24_hours INTEGER,
+      sensor_external_id TEXT,
+      pms_zone_code TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(floor_id, name)
+    );
+    CREATE INDEX IF NOT EXISTS ix_parking_zones_lot_id ON parking_zones(lot_id);
+    CREATE INDEX IF NOT EXISTS ix_parking_zones_floor_id ON parking_zones(floor_id);
+    CREATE TABLE IF NOT EXISTS zone_historical_occupancy (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      lot_id INTEGER NOT NULL REFERENCES parking_lots(id) ON DELETE CASCADE,
+      floor_id INTEGER NOT NULL REFERENCES parking_floors(id) ON DELETE CASCADE,
+      zone_id INTEGER NOT NULL REFERENCES parking_zones(id) ON DELETE CASCADE,
+      timestamp TEXT NOT NULL,
+      occupied_slots INTEGER NOT NULL,
+      capacity INTEGER NOT NULL,
+      occupancy_rate REAL NOT NULL,
+      hour INTEGER NOT NULL,
+      minute_bin INTEGER NOT NULL,
+      day_of_week INTEGER NOT NULL,
+      is_weekend INTEGER NOT NULL,
+      source_type TEXT NOT NULL DEFAULT 'live',
+      created_at TEXT NOT NULL,
+      UNIQUE(zone_id, timestamp, source_type)
+    );
+    CREATE INDEX IF NOT EXISTS ix_zone_hist_zone_dow_hour ON zone_historical_occupancy(zone_id, day_of_week, hour, minute_bin);
   `);
 }
 
@@ -594,6 +659,9 @@ function ensureSchemaUpgrades() {
   if (!cols.has('is_active')) {
     db.exec('ALTER TABLE parking_lots ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
   }
+  if (!cols.has('entrances_json')) {
+    db.exec('ALTER TABLE parking_lots ADD COLUMN entrances_json TEXT');
+  }
   db.exec('CREATE INDEX IF NOT EXISTS ix_parking_lots_owner_id ON parking_lots(owner_id)');
   db.exec(
     'UPDATE parking_lots SET bookable_capacity = MAX(10, CAST(ROUND(capacity * 0.35) AS INTEGER)) WHERE owner_id IS NULL AND bookable_capacity = 0',
@@ -621,7 +689,14 @@ function ensureSchemaUpgrades() {
   if (!bCols.has('points_redeemed')) db.exec('ALTER TABLE bookings ADD COLUMN points_redeemed INTEGER NOT NULL DEFAULT 0');
   if (!bCols.has('points_discount_inr')) db.exec('ALTER TABLE bookings ADD COLUMN points_discount_inr REAL NOT NULL DEFAULT 0.0');
   if (!bCols.has('points_earned')) db.exec('ALTER TABLE bookings ADD COLUMN points_earned INTEGER NOT NULL DEFAULT 0');
+  if (!bCols.has('floor_id')) db.exec('ALTER TABLE bookings ADD COLUMN floor_id INTEGER REFERENCES parking_floors(id) ON DELETE SET NULL');
+  if (!bCols.has('zone_id')) db.exec('ALTER TABLE bookings ADD COLUMN zone_id INTEGER REFERENCES parking_zones(id) ON DELETE SET NULL');
+  if (!bCols.has('floor_name_snapshot')) db.exec('ALTER TABLE bookings ADD COLUMN floor_name_snapshot TEXT');
+  if (!bCols.has('zone_name_snapshot')) db.exec('ALTER TABLE bookings ADD COLUMN zone_name_snapshot TEXT');
+  if (!bCols.has('allocation_mode')) db.exec("ALTER TABLE bookings ADD COLUMN allocation_mode TEXT NOT NULL DEFAULT 'facility_general'");
   db.exec('UPDATE bookings SET base_parking_amount_inr = parking_amount_inr WHERE base_parking_amount_inr = 0.0 AND parking_amount_inr > 0.0');
+  db.exec("UPDATE bookings SET allocation_mode = 'facility_general' WHERE allocation_mode IS NULL OR TRIM(allocation_mode) = ''");
+  db.exec('CREATE INDEX IF NOT EXISTS ix_bookings_zone_status_window ON bookings(zone_id, status, start_time, end_time)');
 
   const pCols = new Set(db.prepare('PRAGMA table_info(payment_transactions)').all().map((c) => c.name));
   if (!pCols.has('transaction_type')) db.exec("ALTER TABLE payment_transactions ADD COLUMN transaction_type TEXT NOT NULL DEFAULT 'charge'");
@@ -1078,6 +1153,12 @@ app.get('/api/discover', async (req, res) => {
 
     const lots = db.prepare('SELECT * FROM parking_lots WHERE is_active = 1 ORDER BY id ASC').all();
     const latestStmt = db.prepare('SELECT * FROM historical_occupancy WHERE lot_id = ? ORDER BY timestamp DESC LIMIT 1');
+    const floorCounts = new Map(
+      db.prepare('SELECT lot_id, COUNT(*) AS cnt FROM parking_floors GROUP BY lot_id').all().map((r) => [r.lot_id, Number(r.cnt || 0)]),
+    );
+    const zoneCounts = new Map(
+      db.prepare('SELECT lot_id, COUNT(*) AS cnt FROM parking_zones GROUP BY lot_id').all().map((r) => [r.lot_id, Number(r.cnt || 0)]),
+    );
     const arrivalMins = arrivalDt.getHours() * 60 + arrivalDt.getMinutes();
 
     let excludedVehicleCount = 0;
@@ -1149,6 +1230,8 @@ app.get('/api/discover', async (req, res) => {
         upper_bound_free_slots: pred.upper_bound_free_slots,
         high_uncertainty: pred.high_uncertainty,
         uncertainty_warning: pred.uncertainty_warning,
+        floors_count: floorCounts.get(lot.id) ?? 0,
+        zones_count: zoneCounts.get(lot.id) ?? 0,
       });
     }
 
@@ -1266,6 +1349,9 @@ app.get('/api/lots/:lotId', (req, res) => {
     .all(lotId)
     .reverse();
 
+  const floorsCount = db.prepare('SELECT COUNT(*) AS cnt FROM parking_floors WHERE lot_id = ?').get(lotId).cnt;
+  const zonesCount = db.prepare('SELECT COUNT(*) AS cnt FROM parking_zones WHERE lot_id = ?').get(lotId).cnt;
+
   res.json({
     lot: {
       id: lot.id,
@@ -1282,6 +1368,9 @@ app.get('/api/lots/:lotId', (req, res) => {
       opening_time: lot.opening_time,
       closing_time: lot.closing_time,
       is_24_hours: Boolean(lot.is_24_hours),
+      floors_count: Number(floorsCount || 0),
+      zones_count: Number(zonesCount || 0),
+      entrances: parseLotEntrancesNode(lot),
     },
     availability_source: history.length ? 'Baseline' : 'Unknown',
     data_label: 'Simulated data',
@@ -1778,7 +1867,13 @@ function serializeUserNode(user) {
   };
 }
 
-function serializeOwnerFacilityNode(lot) {
+function serializeOwnerFacilityNode(lot, floorCounts = null, zoneCounts = null) {
+  const fCount = floorCounts
+    ? (floorCounts.get(lot.id) ?? 0)
+    : Number(db.prepare('SELECT COUNT(*) AS cnt FROM parking_floors WHERE lot_id = ?').get(lot.id).cnt || 0);
+  const zCount = zoneCounts
+    ? (zoneCounts.get(lot.id) ?? 0)
+    : Number(db.prepare('SELECT COUNT(*) AS cnt FROM parking_zones WHERE lot_id = ?').get(lot.id).cnt || 0);
   return {
     id: lot.id,
     owner_id: lot.owner_id ?? null,
@@ -1796,6 +1891,8 @@ function serializeOwnerFacilityNode(lot) {
     closing_time: lot.closing_time,
     is_24_hours: Boolean(lot.is_24_hours),
     is_active: lot.is_active === undefined ? true : Boolean(lot.is_active),
+    floors_count: fCount,
+    zones_count: zCount,
     created_at: String(lot.created_at).replace(' ', 'T'),
   };
 }
@@ -2017,6 +2114,27 @@ function validateFacilityPayloadNode(body) {
   };
 }
 
+function getOwnerFacilityCountsNode(facilities) {
+  const floorCounts = new Map();
+  const zoneCounts = new Map();
+  if (facilities.length === 0) return { floorCounts, zoneCounts, totalFloors: 0, totalZones: 0 };
+  const ids = facilities.map((f) => f.id);
+  const placeholders = ids.map(() => '?').join(',');
+  let totalFloors = 0;
+  let totalZones = 0;
+  for (const r of db.prepare(`SELECT lot_id, COUNT(*) AS cnt FROM parking_floors WHERE lot_id IN (${placeholders}) GROUP BY lot_id`).all(...ids)) {
+    const c = Number(r.cnt || 0);
+    floorCounts.set(r.lot_id, c);
+    totalFloors += c;
+  }
+  for (const r of db.prepare(`SELECT lot_id, COUNT(*) AS cnt FROM parking_zones WHERE lot_id IN (${placeholders}) GROUP BY lot_id`).all(...ids)) {
+    const c = Number(r.cnt || 0);
+    zoneCounts.set(r.lot_id, c);
+    totalZones += c;
+  }
+  return { floorCounts, zoneCounts, totalFloors, totalZones };
+}
+
 app.get('/api/owner/dashboard', requireOwnerNode, (req, res) => {
   const facilities = db
     .prepare('SELECT * FROM parking_lots WHERE owner_id = ? ORDER BY created_at DESC, id DESC')
@@ -2024,6 +2142,7 @@ app.get('/api/owner/dashboard', requireOwnerNode, (req, res) => {
   const activeCount = facilities.filter((f) => Boolean(f.is_active)).length;
   const totalCap = facilities.reduce((acc, f) => acc + Number(f.capacity || 0), 0);
   const totalBookable = facilities.reduce((acc, f) => acc + Number(f.bookable_capacity || 0), 0);
+  const { floorCounts, zoneCounts, totalFloors, totalZones } = getOwnerFacilityCountsNode(facilities);
   const bookingStats = getOwnerDashboardBookingStatsNode(req.authUser.id);
   res.json({
     owner: serializeUserNode(req.authUser),
@@ -2033,9 +2152,11 @@ app.get('/api/owner/dashboard', requireOwnerNode, (req, res) => {
       inactive_facilities: facilities.length - activeCount,
       total_capacity: totalCap,
       total_bookable_capacity: totalBookable,
+      total_floors: totalFloors,
+      total_zones: totalZones,
       booking_stats: bookingStats,
     },
-    facilities: facilities.map(serializeOwnerFacilityNode),
+    facilities: facilities.map((f) => serializeOwnerFacilityNode(f, floorCounts, zoneCounts)),
   });
 });
 
@@ -2043,7 +2164,8 @@ app.get('/api/owner/facilities', requireOwnerNode, (req, res) => {
   const facilities = db
     .prepare('SELECT * FROM parking_lots WHERE owner_id = ? ORDER BY created_at DESC, id DESC')
     .all(req.authUser.id);
-  res.json(facilities.map(serializeOwnerFacilityNode));
+  const { floorCounts, zoneCounts } = getOwnerFacilityCountsNode(facilities);
+  res.json(facilities.map((f) => serializeOwnerFacilityNode(f, floorCounts, zoneCounts)));
 });
 
 app.post('/api/owner/facilities', requireOwnerNode, (req, res) => {
@@ -2086,48 +2208,66 @@ app.post('/api/owner/facilities', requireOwnerNode, (req, res) => {
 
 app.put('/api/owner/facilities/:lotId', requireOwnerNode, (req, res) => {
   const lotId = Number(req.params.lotId);
-  const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
-  if (!lot) return res.status(404).json({ detail: `Parking facility #${lotId} was not found.` });
-  if (lot.owner_id !== req.authUser.id) {
-    return res.status(403).json({ detail: 'You do not have permission to manage this parking facility.' });
-  }
-
   const { errors, data } = validateFacilityPayloadNode(req.body ?? {});
   if (errors.length > 0) {
     return res.status(422).json({ detail: 'Please fix the highlighted facility inputs.', errors });
   }
-  const dup = db
-    .prepare('SELECT id FROM parking_lots WHERE LOWER(name) = ? AND id != ?')
-    .get(data.name.toLowerCase(), lotId);
-  if (dup) {
-    return res.status(409).json({ detail: 'Another parking facility already uses this name.' });
-  }
 
-  db.prepare(
-    `UPDATE parking_lots SET
-      name = ?, address = ?, area = ?, lot_type = ?, latitude = ?, longitude = ?,
-      capacity = ?, bookable_capacity = ?, price_per_hour = ?, supported_vehicles = ?,
-      opening_time = ?, closing_time = ?, is_24_hours = ?, is_active = ?
-     WHERE id = ?`,
-  ).run(
-    data.name,
-    data.address,
-    data.area,
-    data.lot_type,
-    data.latitude,
-    data.longitude,
-    data.capacity,
-    data.bookable_capacity,
-    data.price_per_hour,
-    data.supported_vehicles,
-    data.opening_time,
-    data.closing_time,
-    data.is_24_hours,
-    data.is_active,
-    lotId,
-  );
-  const updated = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
-  return res.json(serializeOwnerFacilityNode(updated));
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
+    if (!lot) {
+      db.exec('ROLLBACK');
+      return res.status(404).json({ detail: `Parking facility #${lotId} was not found.` });
+    }
+    if (lot.owner_id !== req.authUser.id) {
+      db.exec('ROLLBACK');
+      return res.status(403).json({ detail: 'You do not have permission to manage this parking facility.' });
+    }
+    const dup = db
+      .prepare('SELECT id FROM parking_lots WHERE LOWER(name) = ? AND id != ?')
+      .get(data.name.toLowerCase(), lotId);
+    if (dup) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({ detail: 'Another parking facility already uses this name.' });
+    }
+
+    const guardErr = checkLotCapacityReductionAllowedNode(lot, data.capacity, data.bookable_capacity);
+    if (guardErr) {
+      db.exec('ROLLBACK');
+      return res.status(guardErr.status).json({ detail: guardErr.detail });
+    }
+
+    db.prepare(
+      `UPDATE parking_lots SET
+        name = ?, address = ?, area = ?, lot_type = ?, latitude = ?, longitude = ?,
+        capacity = ?, bookable_capacity = ?, price_per_hour = ?, supported_vehicles = ?,
+        opening_time = ?, closing_time = ?, is_24_hours = ?, is_active = ?
+       WHERE id = ?`,
+    ).run(
+      data.name,
+      data.address,
+      data.area,
+      data.lot_type,
+      data.latitude,
+      data.longitude,
+      data.capacity,
+      data.bookable_capacity,
+      data.price_per_hour,
+      data.supported_vehicles,
+      data.opening_time,
+      data.closing_time,
+      data.is_24_hours,
+      data.is_active,
+      lotId,
+    );
+    const updated = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
+    db.exec('COMMIT');
+    return res.json(serializeOwnerFacilityNode(updated));
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
 });
 
 app.patch('/api/owner/facilities/:lotId/status', requireOwnerNode, (req, res) => {
@@ -3103,6 +3243,11 @@ function serializeBookingNode(row, { forOwner = false, includeQr = true } = {}) 
     else paymentStatus = 'simulated_retained';
   }
 
+  const floorRow = row.floor_id ? db.prepare('SELECT name FROM parking_floors WHERE id = ?').get(row.floor_id) : null;
+  const zoneRow = row.zone_id ? db.prepare('SELECT name FROM parking_zones WHERE id = ?').get(row.zone_id) : null;
+  const floorName = row.floor_name_snapshot || floorRow?.name || null;
+  const zoneName = row.zone_name_snapshot || zoneRow?.name || null;
+
   return {
     id: row.id,
     booking_reference: row.booking_reference,
@@ -3113,6 +3258,11 @@ function serializeBookingNode(row, { forOwner = false, includeQr = true } = {}) 
     lot_name: lot?.name ?? `Facility #${row.lot_id}`,
     lot_address: lot?.address ?? '',
     lot_area: lot?.area ?? '',
+    floor_id: row.floor_id ?? null,
+    zone_id: row.zone_id ?? null,
+    floor_name: floorName,
+    zone_name: zoneName,
+    allocation_mode: row.allocation_mode || 'facility_general',
     vehicle_type: row.vehicle_type,
     vehicle_number: row.vehicle_number ?? null,
     spaces_reserved: Number(row.spaces_reserved),
@@ -3237,9 +3387,18 @@ app.get('/api/bookings/availability', (req, res) => {
   const startRaw = String(req.query.start_time || '');
   const endRaw = String(req.query.end_time || '');
   const redeemPoints = req.query.redeem_points !== undefined ? Number(req.query.redeem_points) : 0;
+  const floorId = req.query.floor_id !== undefined && req.query.floor_id !== '' ? Number(req.query.floor_id) : null;
+  const zoneId = req.query.zone_id !== undefined && req.query.zone_id !== '' ? Number(req.query.zone_id) : null;
+  const preference = String(req.query.preference || 'best_match').trim().toLowerCase();
 
   if (!Number.isInteger(lotId) || lotId < 1) {
     return res.status(422).json({ detail: 'lot_id must be a positive integer.' });
+  }
+  if (floorId !== null && (!Number.isInteger(floorId) || floorId < 1)) {
+    return res.status(422).json({ detail: 'floor_id must be a positive integer.' });
+  }
+  if (zoneId !== null && (!Number.isInteger(zoneId) || zoneId < 1)) {
+    return res.status(422).json({ detail: 'zone_id must be a positive integer.' });
   }
   const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
   if (!lot) return res.status(404).json({ detail: `Parking facility #${lotId} was not found.` });
@@ -3258,17 +3417,25 @@ app.get('/api/bookings/availability', (req, res) => {
   if (win.error) return res.status(422).json({ detail: win.error });
 
   const { user: currentUser } = extractUserFromReq(req);
-  const capInfo = computeWindowCapacityNode(lot, win.startDt, win.endDt);
-  const pricing = calculatePricingNode(lot.price_per_hour, win.durationMinutes, spaces, {
+  const alloc = resolveBookingAllocationNode(lot, {
+    startDt: win.startDt,
+    endDt: win.endDt,
+    vehicleType,
+    spaces,
+    floorId,
+    zoneId,
+    preference,
+  });
+  if (alloc.httpError) {
+    return res.status(alloc.httpError.status).json({ detail: alloc.httpError.detail });
+  }
+
+  const pricing = calculatePricingNode(alloc.unit_price, win.durationMinutes, spaces, {
     membershipTier: currentUser ? currentUser.membership_tier : 'bronze',
     redeemPoints: currentUser ? redeemPoints : 0,
     userPointsBalance: currentUser ? Number(currentUser.reward_points_balance || 0) : 0,
     strictPoints: false,
   });
-  let unavailableReason = validateLotEligibilityNode(lot, vehicleType, win.startDt, win.endDt);
-  if (!unavailableReason && capInfo.available_bookable_spaces < spaces) {
-    unavailableReason = `Only ${capInfo.available_bookable_spaces} of ${capInfo.bookable_capacity} bookable space(s) remain available for this time window (${spaces} requested).`;
-  }
 
   const cfg = getPolicyConfigNode();
   const freeDeadline = new Date(win.startDt.getTime() - cfg.freeCancelMinutes * 60 * 1000);
@@ -3289,16 +3456,27 @@ app.get('/api/bookings/availability', (req, res) => {
     vehicle_type: vehicleType,
     spaces_requested: spaces,
     total_physical_capacity: lot.capacity,
-    bookable_capacity: capInfo.bookable_capacity,
-    max_overlapping_reserved: capInfo.max_overlapping_reserved,
-    available_bookable_spaces: capInfo.available_bookable_spaces,
-    overlapping_active_bookings: capInfo.overlapping_active_bookings,
-    is_bookable: unavailableReason === null,
-    unavailable_reason: unavailableReason,
+    bookable_capacity: alloc.bookable_capacity,
+    max_overlapping_reserved: alloc.max_overlapping_reserved,
+    available_bookable_spaces: alloc.available_bookable_spaces,
+    overlapping_active_bookings: alloc.overlapping_active_bookings,
+    is_bookable: alloc.unavailable_reason === null,
+    unavailable_reason: alloc.unavailable_reason,
     pricing,
     free_cancellation_deadline: formatLocalIso(freeDeadline),
     cancellation_policy: getCancellationPolicySummaryNode(),
-    inventory_source: 'Confirmed Owner Bookable Capacity',
+    inventory_source: alloc.has_floors_zones
+      ? 'Confirmed Zone Bookable Capacity'
+      : 'Confirmed Owner Bookable Capacity',
+    has_floors_zones: alloc.has_floors_zones,
+    allocation_mode: alloc.allocation_mode,
+    selected_floor_id: alloc.target_floor_id,
+    selected_zone_id: alloc.target_zone_id,
+    selected_floor_name: alloc.target_floor_name,
+    selected_zone_name: alloc.target_zone_name,
+    recommended_floor_id: alloc.recommended_floor_id,
+    recommended_zone_id: alloc.recommended_zone_id,
+    floors: alloc.floors,
   });
 });
 
@@ -3307,6 +3485,9 @@ app.post('/api/bookings/hold', requireAuthNode, (req, res) => {
   const lotId = Number(body.lot_id);
   const spaces = Number(body.spaces_reserved ?? 1);
   const redeemPoints = Number(body.redeem_points ?? 0);
+  const floorId = body.floor_id !== undefined && body.floor_id !== null ? Number(body.floor_id) : null;
+  const zoneId = body.zone_id !== undefined && body.zone_id !== null ? Number(body.zone_id) : null;
+  const preference = String(body.preference || 'best_match').trim().toLowerCase();
   const vehicleType = String(body.vehicle_type || '').trim().toLowerCase();
   const vehicleNumber =
     typeof body.vehicle_number === 'string' && body.vehicle_number.trim()
@@ -3315,6 +3496,12 @@ app.post('/api/bookings/hold', requireAuthNode, (req, res) => {
 
   if (!Number.isInteger(lotId) || lotId < 1) {
     return res.status(422).json({ detail: 'lot_id must be a positive integer.' });
+  }
+  if (floorId !== null && (!Number.isInteger(floorId) || floorId < 1)) {
+    return res.status(422).json({ detail: 'floor_id must be a positive integer.' });
+  }
+  if (zoneId !== null && (!Number.isInteger(zoneId) || zoneId < 1)) {
+    return res.status(422).json({ detail: 'zone_id must be a positive integer.' });
   }
   if (!Number.isInteger(spaces) || spaces < 1 || spaces > 20) {
     return res.status(422).json({ detail: 'spaces_reserved must be between 1 and 20.' });
@@ -3342,20 +3529,25 @@ app.post('/api/bookings/hold', requireAuthNode, (req, res) => {
       return res.status(401).json({ detail: 'Account no longer exists.' });
     }
 
-    const eligError = validateLotEligibilityNode(lot, vehicleType, win.startDt, win.endDt);
-    if (eligError) {
+    const alloc = resolveBookingAllocationNode(lot, {
+      startDt: win.startDt,
+      endDt: win.endDt,
+      vehicleType,
+      spaces,
+      floorId,
+      zoneId,
+      preference,
+    });
+    if (alloc.httpError) {
       db.exec('ROLLBACK');
-      return res.status(422).json({ detail: eligError });
+      return res.status(alloc.httpError.status).json({ detail: alloc.httpError.detail });
     }
-    const capInfo = computeWindowCapacityNode(lot, win.startDt, win.endDt);
-    if (capInfo.available_bookable_spaces < spaces) {
+    if (alloc.unavailable_reason) {
       db.exec('ROLLBACK');
-      return res.status(409).json({
-        detail: `Insufficient bookable capacity for this window: ${capInfo.available_bookable_spaces} space(s) available out of ${capInfo.bookable_capacity}, requested ${spaces}.`,
-      });
+      return res.status(alloc.failure_status || 409).json({ detail: alloc.unavailable_reason });
     }
 
-    const pricing = calculatePricingNode(lot.price_per_hour, win.durationMinutes, spaces, {
+    const pricing = calculatePricingNode(alloc.unit_price, win.durationMinutes, spaces, {
       membershipTier: lockedUser.membership_tier,
       redeemPoints,
       userPointsBalance: Number(lockedUser.reward_points_balance || 0),
@@ -3374,18 +3566,24 @@ app.post('/api/bookings/hold', requireAuthNode, (req, res) => {
     const info = db
       .prepare(
         `INSERT INTO bookings (
-          booking_reference, user_id, lot_id, vehicle_type, vehicle_number, spaces_reserved,
+          booking_reference, user_id, lot_id, floor_id, zone_id, floor_name_snapshot, zone_name_snapshot, allocation_mode,
+          vehicle_type, vehicle_number, spaces_reserved,
           start_time, end_time, duration_minutes, price_per_hour_snapshot,
           base_parking_amount_inr, membership_tier_snapshot, membership_discount_pct,
           membership_discount_inr, points_redeemed, points_discount_inr, points_earned,
           parking_amount_inr, convenience_fee_inr, total_amount_inr,
           status, hold_expires_at, qr_token, cancellation_fee_inr, refund_amount_inr, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'held', ?, NULL, 0.0, 0.0, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'held', ?, NULL, 0.0, 0.0, ?, ?)`,
       )
       .run(
         ref,
         lockedUser.id,
         lot.id,
+        alloc.target_floor_id,
+        alloc.target_zone_id,
+        alloc.target_floor_name,
+        alloc.target_zone_name,
+        alloc.allocation_mode,
         vehicleType,
         vehicleNumber,
         spaces,
@@ -4409,6 +4607,1340 @@ app.get('/api/owner/retention', requireOwnerNode, (req, res) => {
     empty_state_message:
       'Live retention and membership tier distribution derived from confirmed and completed reservations.',
   });
+});
+
+// --- Phase 6: Multi-Level Floors, Zones, Smart Recommendations & Telemetry (Node Cloud Run Fallback) ---
+
+const MIN_ZONE_HISTORY_ROWS_NODE = 48;
+
+function parseLotEntrancesNode(lot) {
+  if (!lot?.entrances_json) return [];
+  try {
+    const parsed = JSON.parse(lot.entrances_json);
+    if (!Array.isArray(parsed)) return [];
+    const out = [];
+    for (const entry of parsed) {
+      if (entry && typeof entry === 'object' && entry.name) {
+        out.push({
+          name: String(entry.name).slice(0, 100),
+          gate_type: ['entry', 'exit', 'entry_exit'].includes(entry.gate_type) ? entry.gate_type : 'entry_exit',
+          notes: entry.notes ? String(entry.notes).slice(0, 200) : null,
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function effectiveZoneHoursNode(lot, zone) {
+  if (zone.is_24_hours === 1 || zone.is_24_hours === true) {
+    return { open: '00:00', close: '24:00', is24h: true };
+  }
+  if (zone.opening_time && zone.closing_time) {
+    return {
+      open: zone.opening_time,
+      close: zone.closing_time,
+      is24h: zone.is_24_hours !== null && zone.is_24_hours !== undefined ? Boolean(zone.is_24_hours) : false,
+    };
+  }
+  if (zone.is_24_hours === 0 && Boolean(lot.is_24_hours)) {
+    return { open: lot.opening_time, close: lot.closing_time, is24h: false };
+  }
+  return { open: lot.opening_time, close: lot.closing_time, is24h: Boolean(lot.is_24_hours) };
+}
+
+function isZoneWindowWithinOperatingHoursNode(lot, zone, startDt, endDt) {
+  const hrs = effectiveZoneHoursNode(lot, zone);
+  if (hrs.is24h) return { ok: true, reason: null };
+  const openM = parseHhmmMins(hrs.open);
+  const closeM = parseHhmmMins(hrs.close);
+  if (closeM <= openM) return { ok: true, reason: null };
+
+  const startDay = new Date(startDt.getFullYear(), startDt.getMonth(), startDt.getDate()).getTime();
+  const endDay = new Date(endDt.getFullYear(), endDt.getMonth(), endDt.getDate()).getTime();
+  const sameDay = startDay === endDay;
+  const nextDayMidnight =
+    endDay === startDay + 86400000 && endDt.getHours() === 0 && endDt.getMinutes() === 0;
+
+  if (!sameDay && !(nextDayMidnight && closeM === 1440)) {
+    return { ok: false, reason: `Zone ${zone.name} operates ${hrs.open}–${hrs.close} and does not support overnight stays.` };
+  }
+  const arrM = startDt.getHours() * 60 + startDt.getMinutes();
+  const depM = nextDayMidnight ? 1440 : endDt.getHours() * 60 + endDt.getMinutes();
+  if (arrM < openM || depM > closeM) {
+    return { ok: false, reason: `Requested window falls outside zone ${zone.name} operating hours (${hrs.open}–${hrs.close}).` };
+  }
+  return { ok: true, reason: null };
+}
+
+function sweepLineMaxOverlapNode(bookings, startDt, endDt, nowUtcStr) {
+  const events = [];
+  let counted = 0;
+  const startMs = startDt ? startDt.getTime() : null;
+  const endMs = endDt ? endDt.getTime() : null;
+
+  for (const row of bookings) {
+    if (!ACTIVE_CAPACITY_STATUSES.has(row.status)) continue;
+    if (row.status === 'held' && (!row.hold_expires_at || row.hold_expires_at <= nowUtcStr)) continue;
+    const bStart = parseWallDatetimeNode(row.start_time);
+    const bEnd = parseWallDatetimeNode(row.end_time);
+    if (!bStart || !bEnd) continue;
+    const clipStart = startMs !== null ? Math.max(bStart.getTime(), startMs) : bStart.getTime();
+    const clipEnd = endMs !== null ? Math.min(bEnd.getTime(), endMs) : bEnd.getTime();
+    if (clipStart < clipEnd) {
+      counted += 1;
+      const sp = Number(row.spaces_reserved || 0);
+      events.push({ ts: clipStart, delta: sp });
+      events.push({ ts: clipEnd, delta: -sp });
+    }
+  }
+  events.sort((a, b) => a.ts - b.ts || a.delta - b.delta);
+  let active = 0;
+  let peak = 0;
+  for (const ev of events) {
+    active += ev.delta;
+    if (active > peak) peak = active;
+  }
+  return { peak, counted };
+}
+
+function computeZonePeakReservedFromNowNode(zoneId) {
+  const nowUtcStr = toIsoNoMs(new Date());
+  const horizonFloor = toDbWallStr(new Date(Date.now() - 3600000));
+  const rows = db
+    .prepare(
+      `SELECT * FROM bookings
+       WHERE zone_id = ? AND status IN ('held', 'confirmed', 'checked_in') AND end_time > ?`,
+    )
+    .all(zoneId, horizonFloor);
+  return sweepLineMaxOverlapNode(rows, null, null, nowUtcStr).peak;
+}
+
+function computeLotPeakReservedFromNowNode(lotId) {
+  const nowUtcStr = toIsoNoMs(new Date());
+  const horizonFloor = toDbWallStr(new Date(Date.now() - 3600000));
+  const rows = db
+    .prepare(
+      `SELECT * FROM bookings
+       WHERE lot_id = ? AND status IN ('held', 'confirmed', 'checked_in') AND end_time > ?`,
+    )
+    .all(lotId, horizonFloor);
+  return sweepLineMaxOverlapNode(rows, null, null, nowUtcStr).peak;
+}
+
+function checkLotCapacityReductionAllowedNode(lot, newCapacity, newBookable) {
+  const zones = db.prepare('SELECT total_capacity, bookable_capacity FROM parking_zones WHERE lot_id = ?').all(lot.id);
+  if (zones.length > 0) {
+    const sumTotal = zones.reduce((acc, z) => acc + Number(z.total_capacity || 0), 0);
+    const sumBookable = zones.reduce((acc, z) => acc + Number(z.bookable_capacity || 0), 0);
+    if (newCapacity < sumTotal) {
+      return {
+        status: 409,
+        detail: `Cannot reduce facility total capacity to ${newCapacity} because existing zones allocate ${sumTotal} spaces. Reduce zone capacities first.`,
+      };
+    }
+    if (newBookable < sumBookable) {
+      return {
+        status: 409,
+        detail: `Cannot reduce facility bookable capacity to ${newBookable} because existing zones allocate ${sumBookable} bookable spaces. Reduce zone bookable capacities first.`,
+      };
+    }
+  }
+  const peakReserved = computeLotPeakReservedFromNowNode(lot.id);
+  if (newBookable < peakReserved) {
+    return {
+      status: 409,
+      detail: `Cannot reduce bookable capacity to ${newBookable}; there are ${peakReserved} peak overlapping active reservations scheduled.`,
+    };
+  }
+  return null;
+}
+
+function predictForZoneNode(zone, targetDt) {
+  const cap = Math.max(1, Number(zone.total_capacity || 1));
+  const sampleCount = Number(
+    db.prepare('SELECT COUNT(*) AS cnt FROM zone_historical_occupancy WHERE zone_id = ?').get(zone.id).cnt || 0,
+  );
+  if (sampleCount < MIN_ZONE_HISTORY_ROWS_NODE) {
+    return {
+      predicted_occupied_slots: null,
+      predicted_free_slots: null,
+      predicted_occupancy_rate: null,
+      availability_source: 'Unknown',
+      data_label:
+        sampleCount === 0
+          ? 'No zone-level telemetry yet'
+          : `Collecting zone telemetry (${sampleCount}/${MIN_ZONE_HISTORY_ROWS_NODE} samples)`,
+      sample_count: sampleCount,
+      is_crowded: false,
+    };
+  }
+
+  const pyDow = (targetDt.getDay() + 6) % 7;
+  const hour = targetDt.getHours();
+  const minuteBin = Math.floor(targetDt.getMinutes() / 15) * 15;
+  let avgRate = db
+    .prepare(
+      'SELECT AVG(occupancy_rate) AS avg_rate FROM zone_historical_occupancy WHERE zone_id = ? AND day_of_week = ? AND hour = ? AND minute_bin = ?',
+    )
+    .get(zone.id, pyDow, hour, minuteBin)?.avg_rate;
+  if (avgRate === null || avgRate === undefined) {
+    avgRate = db
+      .prepare('SELECT AVG(occupancy_rate) AS avg_rate FROM zone_historical_occupancy WHERE zone_id = ? AND hour = ?')
+      .get(zone.id, hour)?.avg_rate;
+  }
+  if (avgRate === null || avgRate === undefined) {
+    avgRate = db
+      .prepare('SELECT AVG(occupancy_rate) AS avg_rate FROM zone_historical_occupancy WHERE zone_id = ?')
+      .get(zone.id)?.avg_rate;
+  }
+  if (avgRate === null || avgRate === undefined) {
+    return {
+      predicted_occupied_slots: null,
+      predicted_free_slots: null,
+      predicted_occupancy_rate: null,
+      availability_source: 'Unknown',
+      data_label: 'Insufficient zone telemetry',
+      sample_count: sampleCount,
+      is_crowded: false,
+    };
+  }
+
+  const rate = Math.max(0, Math.min(1, Number(avgRate)));
+  const occSlots = Math.max(0, Math.min(cap, Math.round(rate * cap)));
+  const freeSlots = Math.max(0, cap - occSlots);
+  return {
+    predicted_occupied_slots: occSlots,
+    predicted_free_slots: freeSlots,
+    predicted_occupancy_rate: Number(rate.toFixed(4)),
+    availability_source: 'Baseline',
+    data_label: `Zone historical occupancy (${sampleCount} samples)`,
+    sample_count: sampleCount,
+    is_crowded: rate >= 0.78,
+  };
+}
+
+function summarizeZoneDemandInsightsNode(lot, floorRows, targetDt) {
+  const allZones = [];
+  const floorRates = new Map();
+  for (const fl of floorRows) {
+    const fRates = [];
+    for (const z of fl.zones) {
+      allZones.push(z);
+      if (z.forecast.predicted_occupancy_rate !== null) {
+        fRates.push(z.forecast.predicted_occupancy_rate);
+      }
+    }
+    if (fRates.length > 0) {
+      floorRates.set(fl.name, fRates.reduce((a, b) => a + b, 0) / fRates.length);
+    }
+  }
+
+  const knownZones = allZones.filter((z) => z.forecast.predicted_occupancy_rate !== null);
+  const facPred = computeNodeBaselinePrediction(lot, targetDt, false);
+
+  if (knownZones.length === 0) {
+    return {
+      has_sufficient_zone_telemetry: false,
+      facility_forecast_occupancy_rate: facPred.predicted_occupancy_rate,
+      facility_forecast_source: facPred.availability_source,
+      crowded_floors: [],
+      high_demand_zones: [],
+      less_crowded_alternatives: [],
+      summary_message:
+        'Zone-level historical telemetry has not reached the minimum sample threshold yet. Zone forecasts remain Unknown until real zone observations are recorded.',
+    };
+  }
+
+  const crowdedFloors = Array.from(floorRates.entries())
+    .filter(([, r]) => r >= 0.75)
+    .map(([name]) => name);
+  const highDemandZones = knownZones
+    .filter((z) => z.forecast.predicted_occupancy_rate >= 0.78)
+    .map((z) => `${z.floor_name} · ${z.name}`);
+  const sortedCooler = knownZones
+    .filter((z) => z.is_active && z.availability_status === 'available' && z.forecast.predicted_occupancy_rate < 0.75)
+    .sort((a, b) => a.forecast.predicted_occupancy_rate - b.forecast.predicted_occupancy_rate);
+  const lessCrowded = sortedCooler
+    .slice(0, 3)
+    .map((z) => `${z.floor_name} · ${z.name} (${Math.round(z.forecast.predicted_occupancy_rate * 100)}% est. occ)`);
+
+  let msg = `Zone-level demand forecast available for ${knownZones.length} of ${allZones.length} zones.`;
+  if (highDemandZones.length > 0) {
+    msg = `High predicted demand in ${highDemandZones.slice(0, 2).join(', ')}.`;
+    if (lessCrowded.length > 0) msg += ` Lower-congestion alternatives: ${lessCrowded.slice(0, 2).join(', ')}.`;
+  } else if (lessCrowded.length > 0) {
+    msg = `Lightest predicted occupancy in ${lessCrowded.slice(0, 2).join(', ')}.`;
+  }
+
+  return {
+    has_sufficient_zone_telemetry: true,
+    facility_forecast_occupancy_rate: facPred.predicted_occupancy_rate,
+    facility_forecast_source: facPred.availability_source,
+    crowded_floors: crowdedFloors,
+    high_demand_zones: highDemandZones,
+    less_crowded_alternatives: lessCrowded,
+    summary_message: msg,
+  };
+}
+
+function scoreEligibleZonesNode(candidates, preference = 'best_match', entrance = null) {
+  if (candidates.length === 0) return;
+  const maxAvail = Math.max(...candidates.map((c) => c.available_bookable_spaces), 1);
+  const prices = candidates.map((c) => c.effective_price_per_hour);
+  const minPrice = Math.min(...prices);
+  const maxPrice = Math.max(...prices);
+  const priceSpan = Math.max(1.0, maxPrice - minPrice);
+
+  const walks = candidates.map((c) => c.effective_walk_m);
+  const minWalk = Math.min(...walks);
+  const maxWalk = Math.max(...walks);
+  const walkSpan = Math.max(1.0, maxWalk - minWalk);
+  const normEnt = String(entrance || '').trim().toLowerCase();
+
+  for (const c of candidates) {
+    const availNorm = c.available_bookable_spaces / maxAvail;
+    const priceNorm = maxPrice > minPrice ? 1.0 - (c.effective_price_per_hour - minPrice) / priceSpan : 1.0;
+    const walkNorm = maxWalk > minWalk ? 1.0 - (c.effective_walk_m - minWalk) / walkSpan : 1.0;
+    const predRate = c.forecast.predicted_occupancy_rate;
+    const aiFreeNorm = predRate !== null ? 1.0 - predRate : 0.5;
+
+    let score;
+    if (preference === 'cheapest') {
+      score = 0.55 * priceNorm + 0.25 * availNorm + 0.15 * walkNorm + 0.05 * aiFreeNorm;
+    } else if (preference === 'nearest') {
+      score = 0.55 * walkNorm + 0.25 * availNorm + 0.15 * priceNorm + 0.05 * aiFreeNorm;
+    } else if (preference === 'best_availability') {
+      score = 0.60 * availNorm + 0.15 * aiFreeNorm + 0.15 * walkNorm + 0.10 * priceNorm;
+    } else {
+      score = 0.40 * availNorm + 0.25 * walkNorm + 0.20 * priceNorm + 0.15 * aiFreeNorm;
+    }
+    if (normEnt && c.entrance_name && c.entrance_name.toLowerCase().includes(normEnt)) {
+      score += 0.12;
+    }
+
+    const reasons = [`${c.available_bookable_spaces} confirmed bookable spaces`];
+    if (c.walking_distance_m !== null && c.walking_distance_m !== undefined) {
+      reasons.push(`${c.walking_distance_m}m walk${c.entrance_name ? ` via ${c.entrance_name}` : ''}`);
+    } else if (c.entrance_name) {
+      reasons.push(`Near ${c.entrance_name}`);
+    }
+    if (c.price_per_hour_override !== null && c.price_per_hour_override !== undefined) {
+      reasons.push(`₹${Math.round(c.effective_price_per_hour)}/hr zone rate`);
+    }
+    if (predRate !== null) {
+      reasons.push(`AI forecast ${Math.round(predRate * 100)}% occupied`);
+    }
+    c.recommendation_score = Number(score.toFixed(4));
+    c.recommendation_reasons = reasons;
+  }
+
+  candidates.sort(
+    (a, b) =>
+      b.recommendation_score - a.recommendation_score ||
+      b.available_bookable_spaces - a.available_bookable_spaces ||
+      a.effective_price_per_hour - b.effective_price_per_hour ||
+      a.effective_walk_m - b.effective_walk_m ||
+      a.id - b.id,
+  );
+}
+
+function evaluateFacilityZonesNode(
+  lot,
+  { startDt = null, endDt = null, vehicleType = 'car', spaces = 1, preference = 'best_match', entrance = null } = {},
+) {
+  expireStaleHoldsNode(lot.id);
+  processNoShowsNode(lot.id);
+
+  const floors = db
+    .prepare('SELECT * FROM parking_floors WHERE lot_id = ? ORDER BY level_order ASC, id ASC')
+    .all(lot.id);
+  const zones = db.prepare('SELECT * FROM parking_zones WHERE lot_id = ? ORDER BY id ASC').all(lot.id);
+
+  const winStart = startDt || new Date();
+  const winEnd = endDt || new Date(winStart.getTime() + 2 * 3600000);
+  const reqStartStr = toDbWallStr(winStart);
+  const reqEndStr = toDbWallStr(winEnd);
+  const nowUtcStr = toIsoNoMs(new Date());
+
+  const bookings = db
+    .prepare(
+      `SELECT * FROM bookings
+       WHERE lot_id = ? AND status IN ('held', 'confirmed', 'checked_in') AND start_time < ? AND end_time > ?`,
+    )
+    .all(lot.id, reqEndStr, reqStartStr);
+
+  const bookingsByZone = new Map();
+  for (const b of bookings) {
+    if (b.zone_id !== null && b.zone_id !== undefined) {
+      if (!bookingsByZone.has(b.zone_id)) bookingsByZone.set(b.zone_id, []);
+      bookingsByZone.get(b.zone_id).push(b);
+    }
+  }
+
+  const lotPeakReserved = sweepLineMaxOverlapNode(bookings, winStart, winEnd, nowUtcStr).peak;
+  const lotAvailablePool = Math.max(0, Number(lot.bookable_capacity || 0) - lotPeakReserved);
+
+  const zonesByFloor = new Map();
+  for (const z of zones) {
+    if (!zonesByFloor.has(z.floor_id)) zonesByFloor.set(z.floor_id, []);
+    zonesByFloor.get(z.floor_id).push(z);
+  }
+
+  const normVehicle = String(vehicleType || 'car').trim().toLowerCase();
+  const eligibleZones = [];
+  const floorRows = [];
+
+  for (const fl of floors) {
+    const flZones = zonesByFloor.get(fl.id) || [];
+    const zoneDicts = [];
+    let flTotalCap = 0;
+    let flBookableCap = 0;
+    let flActiveRes = 0;
+    let flAvailSum = 0;
+
+    for (const z of flZones) {
+      const zBookings = bookingsByZone.get(z.id) || [];
+      const { peak: zPeak, counted: zCounted } = sweepLineMaxOverlapNode(zBookings, winStart, winEnd, nowUtcStr);
+      const zAvailRaw = Math.max(0, Number(z.bookable_capacity || 0) - zPeak);
+      const zAvailEff = Math.min(zAvailRaw, lotAvailablePool);
+      const hrs = effectiveZoneHoursNode(lot, z);
+      const effPrice =
+        z.price_per_hour_override !== null && z.price_per_hour_override !== undefined
+          ? Number(z.price_per_hour_override)
+          : Number(lot.price_per_hour);
+
+      let ineligibleReason = null;
+      if (!Boolean(lot.is_active)) {
+        ineligibleReason = 'Facility is currently paused.';
+      } else if (!Boolean(fl.is_active)) {
+        ineligibleReason = `Floor ${fl.name} is inactive.`;
+      } else if (!Boolean(z.is_active)) {
+        ineligibleReason = `Zone ${z.name} is inactive.`;
+      } else if (z.availability_status !== 'available') {
+        ineligibleReason = `Zone ${z.name} is marked ${String(z.availability_status).replace('_', ' ')}.`;
+      } else if (['car', 'bike'].includes(normVehicle) && ![normVehicle, 'both'].includes(z.supported_vehicles)) {
+        ineligibleReason = `Zone supports ${z.supported_vehicles} only.`;
+      } else {
+        const hrsCheck = isZoneWindowWithinOperatingHoursNode(lot, z, winStart, winEnd);
+        if (!hrsCheck.ok) {
+          ineligibleReason = hrsCheck.reason;
+        } else if (zAvailEff < spaces) {
+          ineligibleReason = `Only ${zAvailEff} space(s) available in this window (${spaces} requested).`;
+        }
+      }
+
+      const forecast = predictForZoneNode(z, winStart);
+      const effWalk =
+        z.walking_distance_m !== null && z.walking_distance_m !== undefined
+          ? Number(z.walking_distance_m)
+          : Math.abs(Number(fl.level_order || 0)) * 25 + 35;
+
+      const zAvailVisible =
+        Boolean(fl.is_active) && Boolean(z.is_active) && z.availability_status === 'available' ? zAvailEff : 0;
+
+      const zObj = {
+        id: z.id,
+        lot_id: z.lot_id,
+        floor_id: z.floor_id,
+        floor_name: fl.name,
+        name: z.name,
+        zone_code: z.zone_code ?? null,
+        total_capacity: Number(z.total_capacity),
+        bookable_capacity: Number(z.bookable_capacity),
+        supported_vehicles: z.supported_vehicles,
+        price_per_hour_override:
+          z.price_per_hour_override !== null && z.price_per_hour_override !== undefined
+            ? Number(z.price_per_hour_override)
+            : null,
+        effective_price_per_hour: Number(effPrice.toFixed(2)),
+        is_active: Boolean(z.is_active),
+        availability_status: z.availability_status,
+        entrance_name: z.entrance_name || fl.entrance_gate || null,
+        exit_name: z.exit_name ?? null,
+        walking_distance_m:
+          z.walking_distance_m !== null && z.walking_distance_m !== undefined ? Number(z.walking_distance_m) : null,
+        effective_walk_m: effWalk,
+        opening_time: z.opening_time ?? null,
+        closing_time: z.closing_time ?? null,
+        is_24_hours:
+          z.is_24_hours !== null && z.is_24_hours !== undefined ? Boolean(z.is_24_hours) : null,
+        effective_opening_time: hrs.open,
+        effective_closing_time: hrs.close,
+        effective_is_24_hours: hrs.is24h,
+        sensor_external_id: z.sensor_external_id ?? null,
+        pms_zone_code: z.pms_zone_code ?? null,
+        active_reservations_count: zCounted,
+        reserved_spaces_now_or_window: zPeak,
+        available_bookable_spaces: zAvailVisible,
+        is_eligible_for_request: ineligibleReason === null,
+        ineligible_reason: ineligibleReason,
+        is_recommended: false,
+        recommendation_score: null,
+        recommendation_reasons: [],
+        forecast,
+        created_at: toUtcIsoJson(z.created_at),
+        updated_at: toUtcIsoJson(z.updated_at),
+      };
+
+      if (zObj.is_eligible_for_request) eligibleZones.push(zObj);
+      flTotalCap += Number(z.total_capacity);
+      flBookableCap += Number(z.bookable_capacity);
+      flActiveRes += zCounted;
+      if (Boolean(fl.is_active) && Boolean(z.is_active) && z.availability_status === 'available') {
+        flAvailSum += zAvailEff;
+      }
+      zoneDicts.push(zObj);
+    }
+
+    const flRates = zoneDicts
+      .map((zd) => zd.forecast.predicted_occupancy_rate)
+      .filter((r) => r !== null && r !== undefined);
+    const flPredRate = flRates.length > 0 ? Number((flRates.reduce((a, b) => a + b, 0) / flRates.length).toFixed(4)) : null;
+
+    floorRows.push({
+      id: fl.id,
+      lot_id: fl.lot_id,
+      name: fl.name,
+      floor_code: fl.floor_code ?? null,
+      level_order: Number(fl.level_order),
+      description: fl.description ?? null,
+      entrance_gate: fl.entrance_gate ?? null,
+      is_active: Boolean(fl.is_active),
+      total_capacity: flTotalCap,
+      bookable_capacity: flBookableCap,
+      active_reservations_count: flActiveRes,
+      available_bookable_spaces: Boolean(fl.is_active) ? Math.min(flAvailSum, lotAvailablePool) : 0,
+      predicted_occupancy_rate: flPredRate,
+      prediction_source: flPredRate !== null ? zoneDicts[0].forecast.availability_source : 'Unknown',
+      zones: zoneDicts,
+      created_at: toUtcIsoJson(fl.created_at),
+      updated_at: toUtcIsoJson(fl.updated_at),
+    });
+  }
+
+  scoreEligibleZonesNode(eligibleZones, preference, entrance);
+  const recommended = eligibleZones[0] || null;
+  if (recommended) recommended.is_recommended = true;
+
+  const aiInsights = summarizeZoneDemandInsightsNode(lot, floorRows, winStart);
+  const allocatedTotal = zones.reduce((acc, z) => acc + Number(z.total_capacity || 0), 0);
+  const allocatedBookable = zones.reduce((acc, z) => acc + Number(z.bookable_capacity || 0), 0);
+  const activeZonesCount = zones.filter((z) => Boolean(z.is_active) && z.availability_status === 'available').length;
+
+  return {
+    lot_id: lot.id,
+    lot_name: lot.name,
+    has_floors_zones: zones.length > 0,
+    total_floors: floors.length,
+    total_zones: zones.length,
+    active_zones: activeZonesCount,
+    facility_capacity: Number(lot.capacity),
+    facility_bookable_capacity: Number(lot.bookable_capacity || 0),
+    allocated_total_capacity: allocatedTotal,
+    allocated_bookable_capacity: allocatedBookable,
+    unallocated_total_capacity: Math.max(0, Number(lot.capacity) - allocatedTotal),
+    unallocated_bookable_capacity: Math.max(0, Number(lot.bookable_capacity || 0) - allocatedBookable),
+    entrances: parseLotEntrancesNode(lot),
+    recommended_floor_id: recommended ? recommended.floor_id : null,
+    recommended_zone_id: recommended ? recommended.id : null,
+    recommended_zone_name: recommended ? recommended.name : null,
+    recommended_floor_name: recommended ? recommended.floor_name : null,
+    recommendation_reasons: recommended ? recommended.recommendation_reasons : [],
+    ai_insights: aiInsights,
+    floors: floorRows,
+    ranked_eligible_zones: eligibleZones,
+  };
+}
+
+function stripExplorerInternalFieldsNode(evaluated) {
+  return {
+    lot_id: evaluated.lot_id,
+    lot_name: evaluated.lot_name,
+    has_floors_zones: evaluated.has_floors_zones,
+    total_floors: evaluated.total_floors,
+    total_zones: evaluated.total_zones,
+    active_zones: evaluated.active_zones,
+    facility_capacity: evaluated.facility_capacity,
+    facility_bookable_capacity: evaluated.facility_bookable_capacity,
+    allocated_total_capacity: evaluated.allocated_total_capacity,
+    allocated_bookable_capacity: evaluated.allocated_bookable_capacity,
+    unallocated_total_capacity: evaluated.unallocated_total_capacity,
+    unallocated_bookable_capacity: evaluated.unallocated_bookable_capacity,
+    entrances: evaluated.entrances,
+    recommended_floor_id: evaluated.recommended_floor_id,
+    recommended_zone_id: evaluated.recommended_zone_id,
+    recommended_zone_name: evaluated.recommended_zone_name,
+    recommended_floor_name: evaluated.recommended_floor_name,
+    recommendation_reasons: evaluated.recommendation_reasons,
+    ai_insights: evaluated.ai_insights,
+    floors: evaluated.floors.map((fl) => ({
+      ...fl,
+      zones: fl.zones.map(({ effective_walk_m: _ew, ...zRest }) => zRest),
+    })),
+  };
+}
+
+function resolveBookingAllocationNode(
+  lot,
+  { startDt, endDt, vehicleType, spaces, floorId = null, zoneId = null, preference = 'best_match' },
+) {
+  const capInfo = computeWindowCapacityNode(lot, startDt, endDt);
+  const lotEligErr = validateLotEligibilityNode(lot, vehicleType, startDt, endDt);
+  const hasZones = Boolean(db.prepare('SELECT id FROM parking_zones WHERE lot_id = ? LIMIT 1').get(lot.id));
+
+  if (!hasZones) {
+    if (zoneId !== null) {
+      return { httpError: { status: 404, detail: `Parking zone #${zoneId} was not found for facility '${lot.name}'.` } };
+    }
+    if (floorId !== null) {
+      const fExists = db.prepare('SELECT id FROM parking_floors WHERE id = ? AND lot_id = ?').get(floorId, lot.id);
+      if (!fExists) {
+        return { httpError: { status: 404, detail: `Parking floor #${floorId} was not found for facility '${lot.name}'.` } };
+      }
+    }
+    const availableSpaces = capInfo.available_bookable_spaces;
+    let unavailableReason = lotEligErr;
+    let failureStatus = lotEligErr ? 422 : null;
+    if (!unavailableReason && availableSpaces < spaces) {
+      unavailableReason = `Only ${availableSpaces} of ${capInfo.bookable_capacity} bookable space(s) remain available for this time window (${spaces} requested).`;
+      failureStatus = 409;
+    }
+    return {
+      has_floors_zones: false,
+      allocation_mode: 'facility_general',
+      target_floor_id: null,
+      target_zone_id: null,
+      target_floor_name: null,
+      target_zone_name: null,
+      recommended_floor_id: null,
+      recommended_zone_id: null,
+      unit_price: Number(lot.price_per_hour),
+      bookable_capacity: capInfo.bookable_capacity,
+      max_overlapping_reserved: capInfo.max_overlapping_reserved,
+      available_bookable_spaces: availableSpaces,
+      overlapping_active_bookings: capInfo.overlapping_active_bookings,
+      unavailable_reason: unavailableReason,
+      failure_status: failureStatus,
+      floors: [],
+    };
+  }
+
+  const evaluated = evaluateFacilityZonesNode(lot, {
+    startDt,
+    endDt,
+    vehicleType,
+    spaces,
+    preference,
+  });
+
+  const zoneLookup = new Map();
+  const floorLookup = new Map();
+  const floorOptions = evaluated.floors.map((fl) => {
+    floorLookup.set(fl.id, fl);
+    return {
+      id: fl.id,
+      name: fl.name,
+      floor_code: fl.floor_code,
+      level_order: fl.level_order,
+      is_active: fl.is_active,
+      available_bookable_spaces: fl.available_bookable_spaces,
+      zones: fl.zones.map((z) => {
+        zoneLookup.set(z.id, z);
+        return {
+          id: z.id,
+          floor_id: z.floor_id,
+          floor_name: z.floor_name,
+          name: z.name,
+          zone_code: z.zone_code,
+          bookable_capacity: z.bookable_capacity,
+          available_bookable_spaces: z.available_bookable_spaces,
+          max_overlapping_reserved: z.reserved_spaces_now_or_window,
+          effective_price_per_hour: z.effective_price_per_hour,
+          supported_vehicles: z.supported_vehicles,
+          is_active: z.is_active,
+          availability_status: z.availability_status,
+          walking_distance_m: z.walking_distance_m,
+          entrance_name: z.entrance_name,
+          is_eligible: z.is_eligible_for_request,
+          ineligible_reason: z.ineligible_reason,
+          is_recommended: z.is_recommended,
+          recommendation_reasons: z.recommendation_reasons,
+          predicted_occupancy_rate: z.forecast.predicted_occupancy_rate,
+          prediction_source: z.forecast.availability_source,
+        };
+      }),
+    };
+  });
+
+  let targetZone = null;
+  let allocationMode = 'auto_zone';
+  let unavailableReason = lotEligErr;
+  let failureStatus = lotEligErr ? 422 : null;
+
+  if (zoneId !== null) {
+    if (!zoneLookup.has(zoneId)) {
+      return { httpError: { status: 404, detail: `Parking zone #${zoneId} was not found in ${lot.name}.` } };
+    }
+    const zObj = zoneLookup.get(zoneId);
+    if (floorId !== null && zObj.floor_id !== floorId) {
+      return { httpError: { status: 422, detail: `Zone '${zObj.name}' does not belong to floor #${floorId}.` } };
+    }
+    allocationMode = 'selected_zone';
+    targetZone = zObj;
+    if (!unavailableReason && !zObj.is_eligible_for_request) {
+      unavailableReason = zObj.ineligible_reason;
+      failureStatus =
+        zObj.available_bookable_spaces < spaces && zObj.is_active && zObj.availability_status === 'available'
+          ? 409
+          : 422;
+    }
+    if (!unavailableReason && capInfo.available_bookable_spaces < spaces) {
+      unavailableReason = `Facility bookable ceiling reached: only ${capInfo.available_bookable_spaces} space(s) remain across ${lot.name}.`;
+      failureStatus = 409;
+    }
+  } else if (floorId !== null) {
+    if (!floorLookup.has(floorId)) {
+      return { httpError: { status: 404, detail: `Parking floor #${floorId} was not found in ${lot.name}.` } };
+    }
+    const flObj = floorLookup.get(floorId);
+    const floorEligible = evaluated.ranked_eligible_zones.filter((z) => z.floor_id === floorId);
+    allocationMode = 'auto_zone';
+    if (!unavailableReason) {
+      if (!flObj.is_active) {
+        unavailableReason = `Floor '${flObj.name}' is currently inactive.`;
+        failureStatus = 422;
+      } else if (floorEligible.length > 0 && capInfo.available_bookable_spaces >= spaces) {
+        targetZone = floorEligible[0];
+      } else {
+        unavailableReason = `No active zone on floor '${flObj.name}' has ${spaces} compatible ${vehicleType} space(s) available for this window.`;
+        failureStatus = 409;
+      }
+    }
+  } else {
+    allocationMode = 'auto_zone';
+    if (!unavailableReason) {
+      if (evaluated.ranked_eligible_zones.length > 0 && capInfo.available_bookable_spaces >= spaces) {
+        targetZone = evaluated.ranked_eligible_zones[0];
+      } else if (capInfo.available_bookable_spaces < spaces) {
+        unavailableReason = `Only ${capInfo.available_bookable_spaces} of ${capInfo.bookable_capacity} bookable space(s) remain available in ${lot.name} (${spaces} requested).`;
+        failureStatus = 409;
+      } else {
+        unavailableReason = `No active zone in ${lot.name} has ${spaces} compatible ${vehicleType} space(s) available for this time window.`;
+        failureStatus = 409;
+      }
+    }
+  }
+
+  return {
+    has_floors_zones: true,
+    allocation_mode: allocationMode,
+    target_floor_id: targetZone ? targetZone.floor_id : floorId,
+    target_zone_id: targetZone ? targetZone.id : zoneId,
+    target_floor_name: targetZone ? targetZone.floor_name : (floorLookup.get(floorId)?.name ?? null),
+    target_zone_name: targetZone ? targetZone.name : null,
+    recommended_floor_id: evaluated.recommended_floor_id,
+    recommended_zone_id: evaluated.recommended_zone_id,
+    unit_price: targetZone ? targetZone.effective_price_per_hour : Number(lot.price_per_hour),
+    bookable_capacity: targetZone ? targetZone.bookable_capacity : capInfo.bookable_capacity,
+    max_overlapping_reserved: targetZone ? targetZone.reserved_spaces_now_or_window : capInfo.max_overlapping_reserved,
+    available_bookable_spaces: targetZone
+      ? Math.min(targetZone.available_bookable_spaces, capInfo.available_bookable_spaces)
+      : unavailableReason
+        ? 0
+        : capInfo.available_bookable_spaces,
+    overlapping_active_bookings: capInfo.overlapping_active_bookings,
+    unavailable_reason: unavailableReason,
+    failure_status: failureStatus,
+    floors: floorOptions,
+  };
+}
+
+function getOwnedLotNode(lotId, ownerId) {
+  const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
+  if (!lot) return { error: { status: 404, detail: `Parking facility #${lotId} was not found.` } };
+  if (lot.owner_id !== ownerId) {
+    return { error: { status: 403, detail: 'You do not have permission to manage this parking facility.' } };
+  }
+  return { lot };
+}
+
+function getOwnedFloorNode(floorId, ownerId) {
+  const floor = db.prepare('SELECT * FROM parking_floors WHERE id = ?').get(floorId);
+  if (!floor) return { error: { status: 404, detail: `Parking floor #${floorId} was not found.` } };
+  const res = getOwnedLotNode(floor.lot_id, ownerId);
+  if (res.error) return res;
+  return { floor, lot: res.lot };
+}
+
+function getOwnedZoneNode(zoneId, ownerId) {
+  const zone = db.prepare('SELECT * FROM parking_zones WHERE id = ?').get(zoneId);
+  if (!zone) return { error: { status: 404, detail: `Parking zone #${zoneId} was not found.` } };
+  const floor = db.prepare('SELECT * FROM parking_floors WHERE id = ?').get(zone.floor_id);
+  if (!floor) return { error: { status: 404, detail: `Parent floor for zone #${zoneId} was not found.` } };
+  const res = getOwnedLotNode(zone.lot_id, ownerId);
+  if (res.error) return res;
+  return { zone, floor, lot: res.lot };
+}
+
+function validateFloorPayloadNode(body) {
+  const name = typeof body?.name === 'string' ? body.name.trim() : '';
+  if (name.length < 2 || name.length > 120) {
+    return { error: 'Floor name must be between 2 and 120 characters.' };
+  }
+  const levelOrder = body?.level_order !== undefined ? Number(body.level_order) : 0;
+  if (!Number.isInteger(levelOrder) || levelOrder < -20 || levelOrder > 50) {
+    return { error: 'level_order must be an integer between -20 and 50.' };
+  }
+  const floorCode = typeof body?.floor_code === 'string' && body.floor_code.trim() ? body.floor_code.trim().toUpperCase().slice(0, 32) : null;
+  const description = typeof body?.description === 'string' && body.description.trim() ? body.description.trim().slice(0, 255) : null;
+  const entranceGate = typeof body?.entrance_gate === 'string' && body.entrance_gate.trim() ? body.entrance_gate.trim().slice(0, 120) : null;
+  const isActive = body?.is_active === undefined ? true : Boolean(body.is_active);
+  return { data: { name, floorCode, levelOrder, description, entranceGate, isActive } };
+}
+
+function validateZonePayloadNode(body) {
+  const name = typeof body?.name === 'string' ? body.name.trim() : '';
+  if (name.length < 2 || name.length > 120) {
+    return { error: 'Zone name must be between 2 and 120 characters.' };
+  }
+  const totalCap = Number(body?.total_capacity);
+  const bookableCap = Number(body?.bookable_capacity);
+  if (!Number.isInteger(totalCap) || totalCap < 1 || totalCap > 10000) {
+    return { error: 'Zone total_capacity must be between 1 and 10,000.' };
+  }
+  if (!Number.isInteger(bookableCap) || bookableCap < 0 || bookableCap > totalCap) {
+    return { error: 'Zone bookable_capacity must be between 0 and zone total_capacity.' };
+  }
+  const supportedVehicles = String(body?.supported_vehicles || 'both').trim().toLowerCase();
+  if (!['car', 'bike', 'both'].includes(supportedVehicles)) {
+    return { error: 'supported_vehicles must be car, bike, or both.' };
+  }
+  const availStatus = String(body?.availability_status || 'available').trim().toLowerCase();
+  if (!['available', 'temporarily_unavailable', 'maintenance'].includes(availStatus)) {
+    return { error: 'availability_status must be available, temporarily_unavailable, or maintenance.' };
+  }
+  let priceOverride = null;
+  if (body?.price_per_hour_override !== undefined && body.price_per_hour_override !== null && body.price_per_hour_override !== '') {
+    priceOverride = Number(body.price_per_hour_override);
+    if (!Number.isFinite(priceOverride) || priceOverride < 0 || priceOverride > 5000) {
+      return { error: 'price_per_hour_override must be between 0 and 5000.' };
+    }
+    priceOverride = Number(priceOverride.toFixed(2));
+  }
+  let walkM = null;
+  if (body?.walking_distance_m !== undefined && body.walking_distance_m !== null && body.walking_distance_m !== '') {
+    walkM = Number(body.walking_distance_m);
+    if (!Number.isInteger(walkM) || walkM < 0 || walkM > 2000) {
+      return { error: 'walking_distance_m must be between 0 and 2000.' };
+    }
+  }
+  const openT = typeof body?.opening_time === 'string' && body.opening_time.trim() ? body.opening_time.trim() : null;
+  const closeT = typeof body?.closing_time === 'string' && body.closing_time.trim() ? body.closing_time.trim() : null;
+  const is24h = body?.is_24_hours === undefined || body.is_24_hours === null ? null : Boolean(body.is_24_hours);
+  if ((openT && !closeT) || (closeT && !openT)) {
+    if (is24h !== true) return { error: 'Provide both opening and closing times for a zone, or leave both blank.' };
+  }
+  const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+  if (openT && !timeRe.test(openT)) return { error: 'Zone opening_time must be HH:MM.' };
+  if (closeT && !(timeRe.test(closeT) || closeT === '24:00')) return { error: 'Zone closing_time must be HH:MM or 24:00.' };
+  if (openT && closeT && is24h !== true && openT === closeT) {
+    return { error: 'Zone opening and closing times cannot be identical unless marked 24 Hours.' };
+  }
+
+  return {
+    data: {
+      name,
+      zoneCode: typeof body?.zone_code === 'string' && body.zone_code.trim() ? body.zone_code.trim().toUpperCase().slice(0, 32) : null,
+      totalCap,
+      bookableCap,
+      supportedVehicles,
+      priceOverride,
+      isActive: body?.is_active === undefined ? true : Boolean(body.is_active),
+      availStatus,
+      entranceName: typeof body?.entrance_name === 'string' && body.entrance_name.trim() ? body.entrance_name.trim().slice(0, 120) : null,
+      exitName: typeof body?.exit_name === 'string' && body.exit_name.trim() ? body.exit_name.trim().slice(0, 120) : null,
+      walkM,
+      openT,
+      closeT,
+      is24h: is24h === null ? null : (is24h ? 1 : 0),
+      sensorExternalId: typeof body?.sensor_external_id === 'string' && body.sensor_external_id.trim() ? body.sensor_external_id.trim().slice(0, 100) : null,
+      pmsZoneCode: typeof body?.pms_zone_code === 'string' && body.pms_zone_code.trim() ? body.pms_zone_code.trim().slice(0, 100) : null,
+    },
+  };
+}
+
+function validateZoneCapacitySumsNode(lot, newTotal, newBookable, excludeZoneId = null) {
+  const rows = excludeZoneId
+    ? db.prepare('SELECT total_capacity, bookable_capacity FROM parking_zones WHERE lot_id = ? AND id != ?').all(lot.id, excludeZoneId)
+    : db.prepare('SELECT total_capacity, bookable_capacity FROM parking_zones WHERE lot_id = ?').all(lot.id);
+  const otherTotal = rows.reduce((acc, r) => acc + Number(r.total_capacity || 0), 0);
+  const otherBookable = rows.reduce((acc, r) => acc + Number(r.bookable_capacity || 0), 0);
+  const remTotal = Math.max(0, Number(lot.capacity) - otherTotal);
+  const remBookable = Math.max(0, Number(lot.bookable_capacity || 0) - otherBookable);
+  if (otherTotal + newTotal > Number(lot.capacity)) {
+    return `Zone total capacities (${otherTotal + newTotal}) exceed facility capacity (${lot.capacity}). Unallocated remaining total capacity: ${remTotal} spaces.`;
+  }
+  if (otherBookable + newBookable > Number(lot.bookable_capacity || 0)) {
+    return `Zone bookable capacities (${otherBookable + newBookable}) exceed facility bookable capacity (${lot.bookable_capacity}). Unallocated remaining bookable capacity: ${remBookable} spaces.`;
+  }
+  return null;
+}
+
+app.get('/api/lots/:lotId/zones', (req, res) => {
+  const lotId = Number(req.params.lotId);
+  const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
+  if (!lot) return res.status(404).json({ detail: `Parking facility #${lotId} was not found.` });
+
+  const vt = String(req.query.vehicle_type || 'car').trim().toLowerCase();
+  if (!['car', 'bike', 'all'].includes(vt)) {
+    return res.status(422).json({ detail: "vehicle_type must be 'car', 'bike', or 'all'." });
+  }
+  const pref = String(req.query.preference || 'best_match').trim().toLowerCase();
+  if (!['best_match', 'cheapest', 'nearest', 'best_availability'].includes(pref)) {
+    return res.status(422).json({ detail: 'preference must be one of: best_match, cheapest, nearest, best_availability.' });
+  }
+  const spaces = req.query.spaces !== undefined ? Number(req.query.spaces) : 1;
+  if (!Number.isInteger(spaces) || spaces < 1 || spaces > 20) {
+    return res.status(422).json({ detail: 'spaces must be between 1 and 20.' });
+  }
+  const entrance = typeof req.query.entrance === 'string' && req.query.entrance.trim() ? req.query.entrance.trim() : null;
+
+  let startDt = null;
+  let endDt = null;
+  if (req.query.start_time || req.query.end_time) {
+    if (!(req.query.start_time && req.query.end_time)) {
+      return res.status(422).json({ detail: 'Provide both start_time and end_time when checking zone window availability.' });
+    }
+    const win = validateBookingWindowNode(String(req.query.start_time), String(req.query.end_time));
+    if (win.error) return res.status(422).json({ detail: win.error });
+    startDt = win.startDt;
+    endDt = win.endDt;
+  }
+
+  const evaluated = evaluateFacilityZonesNode(lot, {
+    startDt,
+    endDt,
+    vehicleType: vt,
+    spaces,
+    preference: pref,
+    entrance,
+  });
+  return res.json(stripExplorerInternalFieldsNode(evaluated));
+});
+
+app.get('/api/owner/facilities/:lotId/structure', requireOwnerNode, (req, res) => {
+  const owned = getOwnedLotNode(Number(req.params.lotId), req.authUser.id);
+  if (owned.error) return res.status(owned.error.status).json({ detail: owned.error.detail });
+  return res.json(stripExplorerInternalFieldsNode(evaluateFacilityZonesNode(owned.lot)));
+});
+
+app.put('/api/owner/facilities/:lotId/entrances', requireOwnerNode, (req, res) => {
+  const owned = getOwnedLotNode(Number(req.params.lotId), req.authUser.id);
+  if (owned.error) return res.status(owned.error.status).json({ detail: owned.error.detail });
+  const rawList = Array.isArray(req.body?.entrances) ? req.body.entrances : [];
+  if (rawList.length > 20) return res.status(422).json({ detail: 'At most 20 entrances can be configured.' });
+  const cleaned = [];
+  for (const item of rawList) {
+    const nm = typeof item?.name === 'string' ? item.name.trim() : '';
+    if (nm.length < 2) return res.status(422).json({ detail: 'Entrance name must be at least 2 characters.' });
+    const gt = ['entry', 'exit', 'entry_exit'].includes(item?.gate_type) ? item.gate_type : 'entry_exit';
+    const notes = typeof item?.notes === 'string' && item.notes.trim() ? item.notes.trim().slice(0, 200) : null;
+    cleaned.push({ name: nm.slice(0, 100), gate_type: gt, notes });
+  }
+  db.prepare('UPDATE parking_lots SET entrances_json = ? WHERE id = ?').run(JSON.stringify(cleaned), owned.lot.id);
+  const refreshed = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(owned.lot.id);
+  return res.json(stripExplorerInternalFieldsNode(evaluateFacilityZonesNode(refreshed)));
+});
+
+app.post('/api/owner/facilities/:lotId/floors', requireOwnerNode, (req, res) => {
+  const val = validateFloorPayloadNode(req.body);
+  if (val.error) return res.status(422).json({ detail: val.error });
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const owned = getOwnedLotNode(Number(req.params.lotId), req.authUser.id);
+    if (owned.error) {
+      db.exec('ROLLBACK');
+      return res.status(owned.error.status).json({ detail: owned.error.detail });
+    }
+    const dup = db
+      .prepare('SELECT id FROM parking_floors WHERE lot_id = ? AND LOWER(name) = ?')
+      .get(owned.lot.id, val.data.name.toLowerCase());
+    if (dup) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({ detail: `A floor named '${val.data.name}' already exists in ${owned.lot.name}.` });
+    }
+    const nowStr = toIsoNoMs(new Date());
+    db.prepare(
+      `INSERT INTO parking_floors (lot_id, name, floor_code, level_order, description, entrance_gate, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      owned.lot.id,
+      val.data.name,
+      val.data.floorCode,
+      val.data.levelOrder,
+      val.data.description,
+      val.data.entranceGate,
+      val.data.isActive ? 1 : 0,
+      nowStr,
+      nowStr,
+    );
+    const out = stripExplorerInternalFieldsNode(evaluateFacilityZonesNode(owned.lot));
+    db.exec('COMMIT');
+    return res.status(201).json(out);
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+});
+
+app.put('/api/owner/floors/:floorId', requireOwnerNode, (req, res) => {
+  const val = validateFloorPayloadNode(req.body);
+  if (val.error) return res.status(422).json({ detail: val.error });
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const owned = getOwnedFloorNode(Number(req.params.floorId), req.authUser.id);
+    if (owned.error) {
+      db.exec('ROLLBACK');
+      return res.status(owned.error.status).json({ detail: owned.error.detail });
+    }
+    const dup = db
+      .prepare('SELECT id FROM parking_floors WHERE lot_id = ? AND id != ? AND LOWER(name) = ?')
+      .get(owned.lot.id, owned.floor.id, val.data.name.toLowerCase());
+    if (dup) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({ detail: `Another floor named '${val.data.name}' already exists in ${owned.lot.name}.` });
+    }
+    db.prepare(
+      `UPDATE parking_floors SET name = ?, floor_code = ?, level_order = ?, description = ?, entrance_gate = ?, is_active = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      val.data.name,
+      val.data.floorCode,
+      val.data.levelOrder,
+      val.data.description,
+      val.data.entranceGate,
+      val.data.isActive ? 1 : 0,
+      toIsoNoMs(new Date()),
+      owned.floor.id,
+    );
+    const out = stripExplorerInternalFieldsNode(evaluateFacilityZonesNode(owned.lot));
+    db.exec('COMMIT');
+    return res.json(out);
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+});
+
+app.delete('/api/owner/floors/:floorId', requireOwnerNode, (req, res) => {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const owned = getOwnedFloorNode(Number(req.params.floorId), req.authUser.id);
+    if (owned.error) {
+      db.exec('ROLLBACK');
+      return res.status(owned.error.status).json({ detail: owned.error.detail });
+    }
+    expireStaleHoldsNode(owned.lot.id);
+    const zoneIds = db.prepare('SELECT id FROM parking_zones WHERE floor_id = ?').all(owned.floor.id).map((z) => z.id);
+    let activeBooking = db
+      .prepare("SELECT booking_reference, status FROM bookings WHERE floor_id = ? AND status IN ('held', 'confirmed', 'checked_in') LIMIT 1")
+      .get(owned.floor.id);
+    if (!activeBooking && zoneIds.length > 0) {
+      const ph = zoneIds.map(() => '?').join(',');
+      activeBooking = db
+        .prepare(`SELECT booking_reference, status FROM bookings WHERE zone_id IN (${ph}) AND status IN ('held', 'confirmed', 'checked_in') LIMIT 1`)
+        .get(...zoneIds);
+    }
+    if (activeBooking) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({
+        detail: `Cannot delete floor '${owned.floor.name}' because active or upcoming booking ${activeBooking.booking_reference} (${activeBooking.status}) references it.`,
+      });
+    }
+    db.prepare('DELETE FROM parking_floors WHERE id = ?').run(owned.floor.id);
+    const out = stripExplorerInternalFieldsNode(evaluateFacilityZonesNode(owned.lot));
+    db.exec('COMMIT');
+    return res.json(out);
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+});
+
+app.post('/api/owner/floors/:floorId/zones', requireOwnerNode, (req, res) => {
+  const val = validateZonePayloadNode(req.body);
+  if (val.error) return res.status(422).json({ detail: val.error });
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const owned = getOwnedFloorNode(Number(req.params.floorId), req.authUser.id);
+    if (owned.error) {
+      db.exec('ROLLBACK');
+      return res.status(owned.error.status).json({ detail: owned.error.detail });
+    }
+    const dup = db
+      .prepare('SELECT id FROM parking_zones WHERE floor_id = ? AND LOWER(name) = ?')
+      .get(owned.floor.id, val.data.name.toLowerCase());
+    if (dup) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({ detail: `A zone named '${val.data.name}' already exists on floor '${owned.floor.name}'.` });
+    }
+    const capErr = validateZoneCapacitySumsNode(owned.lot, val.data.totalCap, val.data.bookableCap);
+    if (capErr) {
+      db.exec('ROLLBACK');
+      return res.status(422).json({ detail: capErr });
+    }
+    const nowStr = toIsoNoMs(new Date());
+    db.prepare(
+      `INSERT INTO parking_zones (
+        lot_id, floor_id, name, zone_code, total_capacity, bookable_capacity, supported_vehicles,
+        price_per_hour_override, is_active, availability_status, entrance_name, exit_name,
+        walking_distance_m, opening_time, closing_time, is_24_hours, sensor_external_id, pms_zone_code,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      owned.lot.id,
+      owned.floor.id,
+      val.data.name,
+      val.data.zoneCode,
+      val.data.totalCap,
+      val.data.bookableCap,
+      val.data.supportedVehicles,
+      val.data.priceOverride,
+      val.data.isActive ? 1 : 0,
+      val.data.availStatus,
+      val.data.entranceName,
+      val.data.exitName,
+      val.data.walkM,
+      val.data.openT,
+      val.data.closeT,
+      val.data.is24h,
+      val.data.sensorExternalId,
+      val.data.pmsZoneCode,
+      nowStr,
+      nowStr,
+    );
+    const out = stripExplorerInternalFieldsNode(evaluateFacilityZonesNode(owned.lot));
+    db.exec('COMMIT');
+    return res.status(201).json(out);
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+});
+
+app.put('/api/owner/zones/:zoneId', requireOwnerNode, (req, res) => {
+  const val = validateZonePayloadNode(req.body);
+  if (val.error) return res.status(422).json({ detail: val.error });
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const owned = getOwnedZoneNode(Number(req.params.zoneId), req.authUser.id);
+    if (owned.error) {
+      db.exec('ROLLBACK');
+      return res.status(owned.error.status).json({ detail: owned.error.detail });
+    }
+    const dup = db
+      .prepare('SELECT id FROM parking_zones WHERE floor_id = ? AND id != ? AND LOWER(name) = ?')
+      .get(owned.floor.id, owned.zone.id, val.data.name.toLowerCase());
+    if (dup) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({ detail: `Another zone named '${val.data.name}' already exists on floor '${owned.floor.name}'.` });
+    }
+    const capErr = validateZoneCapacitySumsNode(owned.lot, val.data.totalCap, val.data.bookableCap, owned.zone.id);
+    if (capErr) {
+      db.exec('ROLLBACK');
+      return res.status(422).json({ detail: capErr });
+    }
+    const peakReserved = computeZonePeakReservedFromNowNode(owned.zone.id);
+    if (val.data.bookableCap < peakReserved) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({
+        detail: `Cannot reduce zone '${owned.zone.name}' bookable capacity to ${val.data.bookableCap}; there are ${peakReserved} peak overlapping active/confirmed reservations.`,
+      });
+    }
+    db.prepare(
+      `UPDATE parking_zones SET
+        name = ?, zone_code = ?, total_capacity = ?, bookable_capacity = ?, supported_vehicles = ?,
+        price_per_hour_override = ?, is_active = ?, availability_status = ?, entrance_name = ?, exit_name = ?,
+        walking_distance_m = ?, opening_time = ?, closing_time = ?, is_24_hours = ?, sensor_external_id = ?, pms_zone_code = ?,
+        updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      val.data.name,
+      val.data.zoneCode,
+      val.data.totalCap,
+      val.data.bookableCap,
+      val.data.supportedVehicles,
+      val.data.priceOverride,
+      val.data.isActive ? 1 : 0,
+      val.data.availStatus,
+      val.data.entranceName,
+      val.data.exitName,
+      val.data.walkM,
+      val.data.openT,
+      val.data.closeT,
+      val.data.is24h,
+      val.data.sensorExternalId,
+      val.data.pmsZoneCode,
+      toIsoNoMs(new Date()),
+      owned.zone.id,
+    );
+    const out = stripExplorerInternalFieldsNode(evaluateFacilityZonesNode(owned.lot));
+    db.exec('COMMIT');
+    return res.json(out);
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+});
+
+app.patch('/api/owner/zones/:zoneId/availability', requireOwnerNode, (req, res) => {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const owned = getOwnedZoneNode(Number(req.params.zoneId), req.authUser.id);
+    if (owned.error) {
+      db.exec('ROLLBACK');
+      return res.status(owned.error.status).json({ detail: owned.error.detail });
+    }
+    const nextActive =
+      req.body?.is_active !== undefined && req.body.is_active !== null
+        ? (req.body.is_active ? 1 : 0)
+        : owned.zone.is_active;
+    const nextStatus = req.body?.availability_status
+      ? String(req.body.availability_status).trim().toLowerCase()
+      : owned.zone.availability_status;
+    if (!['available', 'temporarily_unavailable', 'maintenance'].includes(nextStatus)) {
+      db.exec('ROLLBACK');
+      return res.status(422).json({ detail: 'availability_status must be available, temporarily_unavailable, or maintenance.' });
+    }
+    db.prepare('UPDATE parking_zones SET is_active = ?, availability_status = ?, updated_at = ? WHERE id = ?').run(
+      nextActive,
+      nextStatus,
+      toIsoNoMs(new Date()),
+      owned.zone.id,
+    );
+    const out = stripExplorerInternalFieldsNode(evaluateFacilityZonesNode(owned.lot));
+    db.exec('COMMIT');
+    return res.json(out);
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+});
+
+app.delete('/api/owner/zones/:zoneId', requireOwnerNode, (req, res) => {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const owned = getOwnedZoneNode(Number(req.params.zoneId), req.authUser.id);
+    if (owned.error) {
+      db.exec('ROLLBACK');
+      return res.status(owned.error.status).json({ detail: owned.error.detail });
+    }
+    expireStaleHoldsNode(owned.lot.id);
+    const activeBooking = db
+      .prepare("SELECT booking_reference, status FROM bookings WHERE zone_id = ? AND status IN ('held', 'confirmed', 'checked_in') LIMIT 1")
+      .get(owned.zone.id);
+    if (activeBooking) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({
+        detail: `Cannot delete zone '${owned.zone.name}' because active or upcoming booking ${activeBooking.booking_reference} (${activeBooking.status}) references it.`,
+      });
+    }
+    db.prepare('DELETE FROM parking_zones WHERE id = ?').run(owned.zone.id);
+    const out = stripExplorerInternalFieldsNode(evaluateFacilityZonesNode(owned.lot));
+    db.exec('COMMIT');
+    return res.json(out);
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+});
+
+app.post('/api/owner/zones/:zoneId/telemetry', requireOwnerNode, (req, res) => {
+  const records = Array.isArray(req.body?.records) ? req.body.records : [];
+  if (records.length === 0 || records.length > 1000) {
+    return res.status(422).json({ detail: 'records must contain between 1 and 1000 telemetry items.' });
+  }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const owned = getOwnedZoneNode(Number(req.params.zoneId), req.authUser.id);
+    if (owned.error) {
+      db.exec('ROLLBACK');
+      return res.status(owned.error.status).json({ detail: owned.error.detail });
+    }
+    const cap = Math.max(1, Number(owned.zone.total_capacity || 1));
+    const nowStr = toIsoNoMs(new Date());
+    let insertedOrUpdated = 0;
+
+    for (const rec of records) {
+      const cleaned = String(rec?.timestamp || '').trim().replace('Z', '');
+      const parsed = new Date(cleaned);
+      if (!cleaned || Number.isNaN(parsed.getTime())) {
+        db.exec('ROLLBACK');
+        return res.status(422).json({ detail: `Invalid telemetry timestamp: ${rec?.timestamp}` });
+      }
+      const srcType = ['live', 'pms', 'historical'].includes(rec?.source_type) ? rec.source_type : 'live';
+      const occ = Math.max(0, Math.min(cap, Number.parseInt(String(rec?.occupied_slots ?? 0), 10) || 0));
+      const rate = Number((occ / cap).toFixed(4));
+      const minBin = Math.floor(parsed.getMinutes() / 15) * 15;
+      parsed.setMinutes(minBin, 0, 0);
+      const tsStr = toDbWallStr(parsed);
+      const pyDow = (parsed.getDay() + 6) % 7;
+
+      const existing = db
+        .prepare('SELECT id FROM zone_historical_occupancy WHERE zone_id = ? AND timestamp = ? AND source_type = ?')
+        .get(owned.zone.id, tsStr, srcType);
+      if (existing) {
+        db.prepare('UPDATE zone_historical_occupancy SET occupied_slots = ?, capacity = ?, occupancy_rate = ? WHERE id = ?').run(
+          occ,
+          cap,
+          rate,
+          existing.id,
+        );
+      } else {
+        db.prepare(
+          `INSERT INTO zone_historical_occupancy (
+            lot_id, floor_id, zone_id, timestamp, occupied_slots, capacity, occupancy_rate,
+            hour, minute_bin, day_of_week, is_weekend, source_type, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          owned.lot.id,
+          owned.floor.id,
+          owned.zone.id,
+          tsStr,
+          occ,
+          cap,
+          rate,
+          parsed.getHours(),
+          minBin,
+          pyDow,
+          pyDow >= 5 ? 1 : 0,
+          srcType,
+          nowStr,
+        );
+      }
+      insertedOrUpdated += 1;
+    }
+
+    const totalSamples = Number(
+      db.prepare('SELECT COUNT(*) AS cnt FROM zone_historical_occupancy WHERE zone_id = ?').get(owned.zone.id).cnt || 0,
+    );
+    db.exec('COMMIT');
+    return res.json({
+      zone_id: owned.zone.id,
+      lot_id: owned.lot.id,
+      floor_id: owned.floor.id,
+      records_processed: insertedOrUpdated,
+      total_zone_telemetry_samples: totalSamples,
+      minimum_samples_required: MIN_ZONE_HISTORY_ROWS_NODE,
+      forecast_ready: totalSamples >= MIN_ZONE_HISTORY_ROWS_NODE,
+    });
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
 });
 
 if (fs.existsSync(DIST_DIR)) {

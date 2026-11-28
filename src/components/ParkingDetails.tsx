@@ -8,20 +8,28 @@ import {
   BookmarkCheck,
   CalendarClock,
   Car,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
+  DoorOpen,
   ExternalLink,
   Footprints,
   Info,
+  Layers,
   MapPin,
   Navigation,
 } from 'lucide-react';
-import { fetchLotDetail, fetchPrediction } from '../api/client';
+import { fetchLotDetail, fetchLotZones, fetchPrediction } from '../api/client';
 import type {
   AuthUser,
   DiscoverLotItem,
   LotDetailResponse,
+  LotZonesExplorerResponse,
   ParkingLot,
+  ParkingZoneDetail,
   PredictResponse,
+  PreferenceType,
   VehicleType,
 } from '../types/parking';
 import { BookingCheckoutModal } from './BookingCheckoutModal';
@@ -89,7 +97,14 @@ export function ParkingDetails({
   const [prediction, setPrediction] = useState<PredictResponse | null>(null);
   const [loadingPrediction, setLoadingPrediction] = useState<boolean>(true);
   const [predictionError, setPredictionError] = useState<string | null>(null);
+  const [zonesData, setZonesData] = useState<LotZonesExplorerResponse | null>(null);
+  const [zonesLoading, setZonesLoading] = useState<boolean>(false);
+  const [zonePreference, setZonePreference] = useState<PreferenceType>('best_match');
+  const [selectedEntrance, setSelectedEntrance] = useState<string>('');
+  const [expandedFloors, setExpandedFloors] = useState<Record<number, boolean>>({});
   const [bookingModalOpen, setBookingModalOpen] = useState<boolean>(false);
+  const [preselectedFloorId, setPreselectedFloorId] = useState<number | null>(null);
+  const [preselectedZoneId, setPreselectedZoneId] = useState<number | null>(null);
 
   useEffect(() => {
     setDurationMinutes(initialDurationMinutes);
@@ -143,6 +158,69 @@ export function ParkingDetails({
       active = false;
     };
   }, [lot.id, arrivalInput]);
+
+  useEffect(() => {
+    let active = true;
+    setZonesLoading(true);
+    const parsedStart = new Date(`${arrivalInput.slice(0, 16)}:00`);
+    const nowMs = Date.now();
+    const withinBookingHorizon =
+      !Number.isNaN(parsedStart.getTime()) &&
+      parsedStart.getTime() >= nowMs - 14 * 60 * 1000 &&
+      parsedStart.getTime() <= nowMs + 29 * 24 * 3600 * 1000;
+
+    let startParam: string | undefined;
+    let endParam: string | undefined;
+    if (withinBookingHorizon) {
+      const endDt = new Date(parsedStart.getTime() + durationMinutes * 60 * 1000);
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const fmt = (d: Date) =>
+        `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:00`;
+      startParam = fmt(parsedStart);
+      endParam = fmt(endDt);
+    }
+
+    fetchLotZones(lot.id, {
+      start_time: startParam,
+      end_time: endParam,
+      vehicle_type: initialVehicleType,
+      spaces: 1,
+      preference: zonePreference,
+      entrance: selectedEntrance || null,
+    })
+      .then((res) => {
+        if (!active) return;
+        setZonesData(res);
+        setExpandedFloors((prev) => {
+          const next = { ...prev };
+          for (const fl of res.floors) {
+            if (next[fl.id] === undefined) next[fl.id] = true;
+          }
+          return next;
+        });
+      })
+      .catch(() => {
+        if (active) setZonesData(null);
+      })
+      .finally(() => {
+        if (active) setZonesLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [lot.id, arrivalInput, durationMinutes, initialVehicleType, zonePreference, selectedEntrance]);
+
+  function openZoneBooking(zone?: ParkingZoneDetail) {
+    if (zone) {
+      setPreselectedFloorId(zone.floor_id);
+      setPreselectedZoneId(zone.id);
+    } else {
+      setPreselectedFloorId(null);
+      setPreselectedZoneId(null);
+    }
+    setBookingModalOpen(true);
+  }
 
   const estimatedCost = Number((lot.price_per_hour * (durationMinutes / 60)).toFixed(2));
   const activeFreeSlots = prediction ? prediction.predicted_free_slots : lot.latest_free_slots;
@@ -250,7 +328,7 @@ export function ParkingDetails({
           <div className="flex flex-col gap-2.5 sm:min-w-[230px]">
             <button
               type="button"
-              onClick={() => setBookingModalOpen(true)}
+              onClick={() => openZoneBooking()}
               className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#00D4E5] px-4 py-2.5 text-xs font-bold text-[#101828] transition-colors hover:bg-[#00B8C8]"
             >
               <BookmarkCheck className="h-4 w-4" />
@@ -421,6 +499,260 @@ export function ParkingDetails({
         </div>
       </div>
 
+      {/* Multi-Level Floor & Zone Explorer (shown when facility defines floors/zones) */}
+      {(zonesLoading || zonesData?.has_floors_zones) && (
+        <div className="mt-6 rounded-xl border border-slate-200 bg-white p-6">
+          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+            <div>
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#008C99]">
+                <Layers className="h-4 w-4" />
+                <span>Multi-Level Floor &amp; Zone Availability</span>
+              </div>
+              <h2 className="mt-1 text-lg font-bold text-[#101828]">
+                Browse Floors &amp; Parking Zones
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Confirmed bookable spaces reflect active reservations; AI zone forecasts stay Unknown until sufficient zone telemetry exists.
+              </p>
+            </div>
+
+            {zonesData && (
+              <div className="flex flex-wrap items-center gap-2.5">
+                {zonesData.entrances.length > 0 && (
+                  <select
+                    aria-label="Filter by entrance gate"
+                    value={selectedEntrance}
+                    onChange={(e) => setSelectedEntrance(e.target.value)}
+                    className="rounded-lg border border-slate-200 bg-[#F5F7FA] px-3 py-1.5 text-xs font-medium text-[#101828]"
+                  >
+                    <option value="">All Entrances</option>
+                    {zonesData.entrances.map((ent) => (
+                      <option key={ent.name} value={ent.name}>
+                        Near {ent.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <select
+                  aria-label="Zone recommendation preference"
+                  value={zonePreference}
+                  onChange={(e) => setZonePreference(e.target.value as PreferenceType)}
+                  className="rounded-lg border border-slate-200 bg-[#F5F7FA] px-3 py-1.5 text-xs font-medium text-[#101828]"
+                >
+                  <option value="best_match">Smart Match</option>
+                  <option value="nearest">Nearest Entrance</option>
+                  <option value="cheapest">Lowest Rate</option>
+                  <option value="best_availability">Most Available Spaces</option>
+                </select>
+              </div>
+            )}
+          </div>
+
+          {zonesLoading && !zonesData ? (
+            <div className="mt-4 space-y-3">
+              {[1, 2].map((i) => (
+                <div key={i} className="h-24 animate-pulse rounded-lg bg-slate-100" />
+              ))}
+            </div>
+          ) : zonesData ? (
+            <div className="mt-4 space-y-4">
+              {/* Recommended Zone & AI Insights Banner */}
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+                {zonesData.recommended_zone_id && (
+                  <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-cyan-200 bg-cyan-50/70 px-4 py-3.5 lg:col-span-7">
+                    <div>
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-[#008C99]">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>Recommended Zone</span>
+                      </div>
+                      <p className="mt-1 text-sm font-bold text-[#101828]">
+                        {zonesData.recommended_floor_name} · {zonesData.recommended_zone_name}
+                      </p>
+                      {zonesData.recommendation_reasons.length > 0 && (
+                        <p className="mt-0.5 text-xs text-slate-600">
+                          {zonesData.recommendation_reasons.join(' · ')}
+                        </p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreselectedFloorId(zonesData.recommended_floor_id ?? null);
+                        setPreselectedZoneId(zonesData.recommended_zone_id ?? null);
+                        setBookingModalOpen(true);
+                      }}
+                      className="rounded-lg bg-[#101828] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1D2939]"
+                    >
+                      Reserve Recommended Zone
+                    </button>
+                  </div>
+                )}
+
+                <div
+                  className={`rounded-xl border border-slate-200 bg-[#F5F7FA] px-4 py-3.5 text-xs ${
+                    zonesData.recommended_zone_id ? 'lg:col-span-5' : 'lg:col-span-12'
+                  }`}
+                >
+                  <p className="font-semibold text-[#101828]">
+                    Zone Demand Insights ({zonesData.ai_insights.facility_forecast_source})
+                  </p>
+                  <p className="mt-1 leading-relaxed text-slate-600">
+                    {zonesData.ai_insights.summary_message}
+                  </p>
+                  {(zonesData.ai_insights.crowded_floors.length > 0 ||
+                    zonesData.ai_insights.less_crowded_alternatives.length > 0) && (
+                    <p className="mt-1.5 text-[11px] text-slate-500">
+                      {zonesData.ai_insights.crowded_floors.length > 0
+                        ? `Busy floors: ${zonesData.ai_insights.crowded_floors.join(', ')}`
+                        : ''}
+                      {zonesData.ai_insights.crowded_floors.length > 0 &&
+                      zonesData.ai_insights.less_crowded_alternatives.length > 0
+                        ? ' · '
+                        : ''}
+                      {zonesData.ai_insights.less_crowded_alternatives.length > 0
+                        ? `Calmer options: ${zonesData.ai_insights.less_crowded_alternatives.join(', ')}`
+                        : ''}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Floor & Zone Breakdown */}
+              <div className="space-y-3">
+                {zonesData.floors.map((floor) => {
+                  const expanded = expandedFloors[floor.id] ?? true;
+                  return (
+                    <div key={floor.id} className="rounded-xl border border-slate-200 bg-white">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedFloors((prev) => ({ ...prev, [floor.id]: !expanded }))
+                        }
+                        className="flex w-full flex-wrap items-center justify-between gap-3 px-4 py-3 text-left hover:bg-[#F5F7FA]/70"
+                      >
+                        <div className="flex items-center gap-2.5">
+                          {expanded ? (
+                            <ChevronDown className="h-4 w-4 text-slate-500" />
+                          ) : (
+                            <ChevronRight className="h-4 w-4 text-slate-500" />
+                          )}
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                              <span className="text-sm font-bold text-[#101828]">{floor.name}</span>
+                              {floor.floor_code && <span>· {floor.floor_code}</span>}
+                              {floor.entrance_gate && (
+                                <span className="inline-flex items-center gap-1">
+                                  · <DoorOpen className="h-3 w-3" /> {floor.entrance_gate}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-4 font-mono text-xs tabular-nums">
+                          <span className="font-semibold text-[#008C99]">
+                            {floor.available_bookable_spaces} / {floor.bookable_capacity} bookable
+                          </span>
+                          <span className="text-slate-500">
+                            {floor.predicted_occupancy_rate !== null
+                              ? `${Math.round(floor.predicted_occupancy_rate * 100)}% est. occ`
+                              : 'AI Forecast: Unknown'}
+                          </span>
+                        </div>
+                      </button>
+
+                      {expanded && floor.zones.length > 0 && (
+                        <div className="divide-y divide-slate-100 border-t border-slate-100">
+                          {floor.zones.map((zone) => (
+                            <div
+                              key={zone.id}
+                              className="flex flex-wrap items-center justify-between gap-4 px-4 py-3 text-xs"
+                            >
+                              <div className="min-w-[220px] flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-bold text-[#101828]">{zone.name}</span>
+                                  {zone.zone_code && (
+                                    <span className="font-mono text-[11px] text-slate-500">
+                                      {zone.zone_code}
+                                    </span>
+                                  )}
+                                  {zone.is_recommended && (
+                                    <span className="font-semibold text-[#008C99]">
+                                      · Recommended
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="mt-0.5 text-slate-500">
+                                  <span className="capitalize">
+                                    {zone.supported_vehicles === 'both'
+                                      ? 'Car & Bike'
+                                      : `${zone.supported_vehicles} only`}
+                                  </span>
+                                  {' · '}
+                                  {zone.effective_is_24_hours
+                                    ? '24h'
+                                    : `${zone.effective_opening_time}–${zone.effective_closing_time}`}
+                                  {zone.entrance_name ? ` · ${zone.entrance_name}` : ''}
+                                  {zone.walking_distance_m !== null
+                                    ? ` (${zone.walking_distance_m}m walk)`
+                                    : ''}
+                                </p>
+                                {!zone.is_eligible_for_request && zone.ineligible_reason && (
+                                  <p className="mt-0.5 font-medium text-[#D97706]">
+                                    {zone.ineligible_reason}
+                                  </p>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-5 font-mono tabular-nums">
+                                <div className="text-right">
+                                  <span className="block text-[11px] text-slate-400">Confirmed</span>
+                                  <span
+                                    className={`font-bold ${
+                                      zone.available_bookable_spaces > 0 && zone.is_eligible_for_request
+                                        ? 'text-[#16A34A]'
+                                        : 'text-slate-500'
+                                    }`}
+                                  >
+                                    {zone.available_bookable_spaces} / {zone.bookable_capacity}
+                                  </span>
+                                </div>
+                                <div className="text-right">
+                                  <span className="block text-[11px] text-slate-400">AI Forecast</span>
+                                  <span className="font-semibold text-[#101828]">
+                                    {zone.forecast.predicted_occupancy_rate !== null
+                                      ? `${Math.round(zone.forecast.predicted_occupancy_rate * 100)}% occ`
+                                      : 'Unknown'}
+                                  </span>
+                                </div>
+                                <div className="text-right">
+                                  <span className="block text-[11px] text-slate-400">Rate</span>
+                                  <span className="font-bold text-[#101828]">
+                                    ₹{zone.effective_price_per_hour}/hr
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={!zone.is_eligible_for_request}
+                                  onClick={() => openZoneBooking(zone)}
+                                  className="rounded-lg bg-[#101828] px-3 py-1.5 font-sans text-xs font-semibold text-white hover:bg-[#1D2939] disabled:cursor-not-allowed disabled:opacity-40"
+                                >
+                                  Reserve Zone
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      )}
+
       {/* Location Map & 24h Baseline Table */}
       <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-12">
         <div className="lg:col-span-7">
@@ -517,6 +849,9 @@ export function ParkingDetails({
           initialArrivalTime={arrivalInput}
           initialDurationMinutes={durationMinutes}
           initialVehicleType={initialVehicleType}
+          initialFloorId={preselectedFloorId}
+          initialZoneId={preselectedZoneId}
+          initialPreference={zonePreference}
           onClose={() => setBookingModalOpen(false)}
           onRequireAuth={() => {
             setBookingModalOpen(false);

@@ -12,7 +12,9 @@ import type {
   DiscoverParams,
   DiscoverResponse,
   DriverBookingsListResponse,
+  FacilityEntranceItem,
   LotDetailResponse,
+  LotZonesExplorerResponse,
   LoyaltyPolicySummary,
   OwnerBookingsListResponse,
   OwnerDashboardResponse,
@@ -22,15 +24,21 @@ import type {
   OwnerLedgerResponse,
   OwnerQrVerifyResponse,
   OwnerRetentionResponse,
+  ParkingFloorPayload,
   ParkingLot,
+  ParkingZonePayload,
   PipelineRunResult,
   PipelineStatus,
   PredictResponse,
+  PreferenceType,
   QrActionType,
   SearchPayload,
   SearchRecord,
   SessionResponse,
   ValidationFieldError,
+  ZoneAvailabilityStatus,
+  ZoneTelemetryIngestResponse,
+  ZoneTelemetryRecordPayload,
 } from '../types/parking';
 
 let inMemoryAuthToken: string | null = null;
@@ -353,6 +361,9 @@ export async function fetchBookingAvailability(params: {
   vehicle_type: string;
   spaces: number;
   redeem_points?: number;
+  floor_id?: number | null;
+  zone_id?: number | null;
+  preference?: PreferenceType;
 }): Promise<BookingAvailabilityResponse> {
   const query = new URLSearchParams({
     lot_id: String(params.lot_id),
@@ -363,6 +374,15 @@ export async function fetchBookingAvailability(params: {
   });
   if (params.redeem_points && params.redeem_points > 0) {
     query.set('redeem_points', String(params.redeem_points));
+  }
+  if (params.floor_id !== undefined && params.floor_id !== null) {
+    query.set('floor_id', String(params.floor_id));
+  }
+  if (params.zone_id !== undefined && params.zone_id !== null) {
+    query.set('zone_id', String(params.zone_id));
+  }
+  if (params.preference) {
+    query.set('preference', params.preference);
   }
   const res = await fetchWithWarmupRetry(
     `/api/bookings/availability?${query.toString()}`,
@@ -610,6 +630,199 @@ export async function fetchOwnerRetention(): Promise<OwnerRetentionResponse> {
   );
   return handleJsonResponse<OwnerRetentionResponse>(res);
 }
+
+// --- Phase 6: Multi-Level Floors, Zones, Entrances & Telemetry Endpoints ---
+
+export async function fetchLotZones(
+  lotId: number,
+  params?: {
+    start_time?: string;
+    end_time?: string;
+    vehicle_type?: 'car' | 'bike' | 'all';
+    spaces?: number;
+    preference?: PreferenceType;
+    entrance?: string | null;
+  },
+): Promise<LotZonesExplorerResponse> {
+  const query = new URLSearchParams();
+  if (params?.start_time) query.set('start_time', params.start_time);
+  if (params?.end_time) query.set('end_time', params.end_time);
+  if (params?.vehicle_type) query.set('vehicle_type', params.vehicle_type);
+  if (params?.spaces !== undefined) query.set('spaces', String(params.spaces));
+  if (params?.preference) query.set('preference', params.preference);
+  if (params?.entrance) query.set('entrance', params.entrance);
+  const qs = query.toString();
+  const res = await fetchWithWarmupRetry(`/api/lots/${lotId}/zones${qs ? `?${qs}` : ''}`);
+  return handleJsonResponse<LotZonesExplorerResponse>(res);
+}
+
+export async function fetchOwnerFacilityStructure(lotId: number): Promise<LotZonesExplorerResponse> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/facilities/${lotId}/structure`,
+    {
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<LotZonesExplorerResponse>(res);
+}
+
+export async function updateOwnerFacilityEntrances(
+  lotId: number,
+  entrances: FacilityEntranceItem[],
+): Promise<LotZonesExplorerResponse> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/facilities/${lotId}/entrances`,
+    {
+      method: 'PUT',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ entrances }),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<LotZonesExplorerResponse>(res);
+}
+
+export async function createOwnerFloor(
+  lotId: number,
+  payload: ParkingFloorPayload,
+): Promise<LotZonesExplorerResponse> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/facilities/${lotId}/floors`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<LotZonesExplorerResponse>(res);
+}
+
+export async function updateOwnerFloor(
+  floorId: number,
+  payload: ParkingFloorPayload,
+): Promise<LotZonesExplorerResponse> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/floors/${floorId}`,
+    {
+      method: 'PUT',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<LotZonesExplorerResponse>(res);
+}
+
+export async function deleteOwnerFloor(floorId: number): Promise<LotZonesExplorerResponse> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/floors/${floorId}`,
+    {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<LotZonesExplorerResponse>(res);
+}
+
+export async function createOwnerZone(
+  floorId: number,
+  payload: ParkingZonePayload,
+): Promise<LotZonesExplorerResponse> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/floors/${floorId}/zones`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<LotZonesExplorerResponse>(res);
+}
+
+export async function updateOwnerZone(
+  zoneId: number,
+  payload: ParkingZonePayload,
+): Promise<LotZonesExplorerResponse> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/zones/${zoneId}`,
+    {
+      method: 'PUT',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<LotZonesExplorerResponse>(res);
+}
+
+export async function toggleOwnerZoneAvailability(
+  zoneId: number,
+  payload: { is_active?: boolean; availability_status?: ZoneAvailabilityStatus },
+): Promise<LotZonesExplorerResponse> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/zones/${zoneId}/availability`,
+    {
+      method: 'PATCH',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<LotZonesExplorerResponse>(res);
+}
+
+export async function deleteOwnerZone(zoneId: number): Promise<LotZonesExplorerResponse> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/zones/${zoneId}`,
+    {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<LotZonesExplorerResponse>(res);
+}
+
+export async function ingestZoneTelemetry(
+  zoneId: number,
+  records: ZoneTelemetryRecordPayload[],
+): Promise<ZoneTelemetryIngestResponse> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/zones/${zoneId}/telemetry`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ records }),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<ZoneTelemetryIngestResponse>(res);
+}
+
 
 
 

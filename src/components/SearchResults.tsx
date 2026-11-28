@@ -437,7 +437,12 @@ export function SearchResults({
                         />
                         <h3 className="text-base font-semibold text-[#101828]">{lot.name}</h3>
                       </div>
-                      <p className="mt-1 text-xs text-slate-500">{lot.address}</p>
+                      <p className="mt-1 text-xs text-slate-500">
+                        {lot.address}
+                        {(lot.floors_count ?? 0) > 0
+                          ? ` · ${lot.floors_count} ${lot.floors_count === 1 ? 'floor' : 'floors'}, ${lot.zones_count ?? 0} zones`
+                          : ''}
+                      </p>
 
                       {lot.closes_before_departure && (
                         <div className="mt-2 inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">

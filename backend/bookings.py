@@ -10,7 +10,7 @@ from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from backend.database import DB_ENGINE_NAME, SessionLocal, engine
+from backend.database import DB_ENGINE_NAME, SessionLocal, engine, run_atomic_tx
 from backend.loyalty import (
     award_points_and_upgrade_on_completion,
     compute_points_for_parking,
@@ -27,15 +27,30 @@ from backend.models import (
     CancellationIncident,
     Checkin,
     LedgerEntry,
+    ParkingFloor,
     ParkingLot,
+    ParkingZone,
     PaymentTransaction,
+    PaymentWebhookEvent,
     User,
+)
+from backend.razorpay_service import (
+    create_razorpay_order,
+    fetch_razorpay_payment,
+    get_razorpay_config,
+    refund_razorpay_payment,
+    require_razorpay_credentials,
+    sanitize_gateway_payload,
+    verify_checkout_signature,
+    verify_webhook_signature,
 )
 from backend.schemas import (
     BookingAvailabilityResponse,
+    BookingFloorOption,
     BookingHoldRequest,
     BookingPayRequest,
     BookingRecordResponse,
+    BookingZoneOption,
     CancellationIncidentResponse,
     CancellationPolicySummary,
     CancellationPreviewResponse,
@@ -46,8 +61,13 @@ from backend.schemas import (
     OwnerBookingsSummary,
     OwnerIncidentsResponse,
     OwnerLedgerResponse,
+    PaymentConfigResponse,
     PricingBreakdown,
+    RazorpayFailRequest,
+    RazorpayOrderCreateResponse,
+    RazorpayVerifyRequest,
 )
+from backend.zones import evaluate_facility_zones
 
 HOLD_TTL_MINUTES = 10
 ACTIVE_CAPACITY_STATUSES = ("held", "confirmed", "checked_in")
@@ -56,7 +76,6 @@ CONVENIENCE_FEE_MIN_INR = 10.0
 CONVENIENCE_FEE_MAX_INR = 50.0
 MAX_SPACES_PER_BOOKING = 20
 
-_SQLITE_BOOKING_LOCK = threading.RLock()
 _T = TypeVar("_T")
 
 
@@ -328,7 +347,7 @@ def _apply_no_show_transition(
         .filter(
             PaymentTransaction.booking_id == booking.id,
             PaymentTransaction.transaction_type == "charge",
-            PaymentTransaction.status == "simulated_succeeded",
+            PaymentTransaction.status.in_(["simulated_succeeded", "razorpay_succeeded"]),
         )
         .order_by(PaymentTransaction.id.desc())
         .first()
@@ -351,21 +370,55 @@ def _apply_no_show_transition(
             .first()
         )
         if not existing_refund and not existing_reversal:
+            is_rzp = latest_charge.gateway == "razorpay"
+            refund_mode = "razorpay_test" if is_rzp else "test_mode"
+            settlement_mode = "razorpay_test" if is_rzp else "test_simulated"
             refund_ref = f"TESTREF-{secrets.token_hex(6).upper()}"
+            rzp_refund_id = None
+            rzp_refund_payload = None
+            if is_rzp and latest_charge.gateway_payment_id and refund_amount > 0 and get_razorpay_config()["enabled"]:
+                try:
+                    rzp_refund = refund_razorpay_payment(
+                        payment_id=latest_charge.gateway_payment_id,
+                        amount_paise=int(round(refund_amount * 100)),
+                        notes={
+                            "booking_reference": booking.booking_reference,
+                            "cancellation_type": "no_show",
+                        },
+                    )
+                    rzp_refund_id = rzp_refund.get("id")
+                    if rzp_refund_id:
+                        refund_ref = str(rzp_refund_id)
+                    rzp_refund_payload = sanitize_gateway_payload(rzp_refund)
+                except Exception:
+                    rzp_refund_id = None
+
             booking.refund_reference = refund_ref
+            refund_status = (
+                ("razorpay_refunded" if is_rzp else "simulated_refunded")
+                if refund_amount > 0
+                else ("razorpay_zero_refund" if is_rzp else "simulated_zero_refund")
+            )
             refund_tx = PaymentTransaction(
                 booking_id=booking.id,
                 user_id=booking.user_id,
                 payment_reference=refund_ref,
                 transaction_type="refund",
                 parent_payment_id=latest_charge.id,
-                payment_mode="test_mode",
+                gateway="razorpay" if is_rzp else "internal_test",
+                gateway_order_id=latest_charge.gateway_order_id,
+                gateway_payment_id=latest_charge.gateway_payment_id,
+                gateway_refund_id=rzp_refund_id,
+                gateway_status="refunded" if (is_rzp and refund_amount > 0) else None,
+                amount_paise=int(round(refund_amount * 100)),
+                gateway_payload_json=rzp_refund_payload,
+                payment_mode=refund_mode,
                 payment_method=latest_charge.payment_method,
                 parking_amount_inr=parking_refund,
                 convenience_fee_inr=0.0,
                 total_amount_inr=refund_amount,
                 currency="INR",
-                status="simulated_refunded" if refund_amount > 0 else "simulated_zero_refund",
+                status=refund_status,
                 failure_reason=None,
                 is_test_mode=True,
                 created_at=now_utc,
@@ -384,7 +437,7 @@ def _apply_no_show_transition(
                         beneficiary_type="facility_owner",
                         amount_inr=-parking_amt,
                         currency="INR",
-                        settlement_mode="test_simulated",
+                        settlement_mode=settlement_mode,
                         description=f"Test-mode parking charge reversal on no-show for {booking.booking_reference}",
                         created_at=now_utc,
                     )
@@ -400,7 +453,7 @@ def _apply_no_show_transition(
                         beneficiary_type="facility_owner",
                         amount_inr=no_show_fee,
                         currency="INR",
-                        settlement_mode="test_simulated",
+                        settlement_mode=settlement_mode,
                         description=f"Test-mode no-show fee ({int(round(cfg['no_show_fee_rate']*100))}%, max ₹{cfg['no_show_max_fee_inr']:.0f}) for {booking.booking_reference}",
                         created_at=now_utc,
                     )
@@ -493,32 +546,7 @@ def compute_window_capacity(
 
 
 def _run_atomic_tx(fn: Callable[[Session], _T]) -> _T:
-    if DB_ENGINE_NAME == "sqlite":
-        with _SQLITE_BOOKING_LOCK:
-            with engine.connect() as conn:
-                conn.exec_driver_sql("BEGIN IMMEDIATE")
-                tx_db = Session(bind=conn, expire_on_commit=False)
-                try:
-                    result = fn(tx_db)
-                    tx_db.flush()
-                    conn.commit()
-                    return result
-                except Exception:
-                    conn.rollback()
-                    raise
-                finally:
-                    tx_db.close()
-    else:
-        tx_db = SessionLocal()
-        try:
-            result = fn(tx_db)
-            tx_db.commit()
-            return result
-        except Exception:
-            tx_db.rollback()
-            raise
-        finally:
-            tx_db.close()
+    return run_atomic_tx(fn)
 
 
 def _generate_booking_reference(db: Session) -> str:
@@ -582,7 +610,10 @@ def serialize_booking(
     charge_tx = latest_payment if (latest_payment and latest_payment.transaction_type == "charge") else None
     if charge_tx is None:
         charge_txs = [p for p in payments if p.transaction_type == "charge"]
-        if charge_txs:
+        succeeded_charges = [p for p in charge_txs if p.status in {"simulated_succeeded", "razorpay_succeeded"}]
+        if succeeded_charges:
+            charge_tx = succeeded_charges[-1]
+        elif charge_txs:
             charge_tx = charge_txs[-1]
         elif payments:
             charge_tx = payments[-1]
@@ -605,14 +636,19 @@ def serialize_booking(
         else None
     )
 
+    is_rzp_charge = bool(charge_tx and charge_tx.gateway == "razorpay")
     payment_status = charge_tx.status if charge_tx else None
     if refund_tx:
+        prefix = "razorpay" if (refund_tx.gateway == "razorpay" or is_rzp_charge) else "simulated"
         if float(booking.refund_amount_inr or 0.0) >= float(booking.total_amount_inr or 0.0) - 0.01:
-            payment_status = "simulated_refunded"
+            payment_status = f"{prefix}_refunded"
         elif float(booking.refund_amount_inr or 0.0) > 0:
-            payment_status = "simulated_partially_refunded"
+            payment_status = f"{prefix}_partially_refunded"
         else:
-            payment_status = "simulated_retained"
+            payment_status = f"{prefix}_retained"
+
+    floor_name = booking.floor_name_snapshot or (booking.floor.name if booking.floor else None)
+    zone_name = booking.zone_name_snapshot or (booking.zone.name if booking.zone else None)
 
     return BookingRecordResponse(
         id=booking.id,
@@ -624,6 +660,11 @@ def serialize_booking(
         lot_name=lot_obj.name if lot_obj else f"Facility #{booking.lot_id}",
         lot_address=lot_obj.address if lot_obj else "",
         lot_area=lot_obj.area if lot_obj else "",
+        floor_id=booking.floor_id,
+        zone_id=booking.zone_id,
+        floor_name=floor_name,
+        zone_name=zone_name,
+        allocation_mode=booking.allocation_mode or "facility_general",
         vehicle_type=booking.vehicle_type,
         vehicle_number=booking.vehicle_number,
         spaces_reserved=int(booking.spaces_reserved),
@@ -661,8 +702,13 @@ def serialize_booking(
         refund_reference=booking.refund_reference or (refund_tx.payment_reference if refund_tx else None),
         no_show_marked_at=_as_utc_aware(booking.no_show_marked_at),
         payment_mode=charge_tx.payment_mode if charge_tx else "test_mode",
+        payment_gateway=charge_tx.gateway if charge_tx else "internal_test",
+        payment_method=charge_tx.payment_method if charge_tx else None,
         payment_status=payment_status,
         payment_reference=charge_tx.payment_reference if charge_tx else None,
+        razorpay_order_id=charge_tx.gateway_order_id if charge_tx else None,
+        razorpay_payment_id=charge_tx.gateway_payment_id if charge_tx else None,
+        razorpay_refund_id=refund_tx.gateway_refund_id if refund_tx else None,
         created_at=_as_utc_aware(booking.created_at) or utc_now_naive(),
         updated_at=_as_utc_aware(booking.updated_at) or utc_now_naive(),
     )
@@ -688,6 +734,231 @@ def _validate_lot_eligibility(
     return None
 
 
+def _resolve_booking_allocation(
+    db: Session,
+    lot: ParkingLot,
+    *,
+    start_dt: datetime,
+    end_dt: datetime,
+    vehicle_type: str,
+    spaces_requested: int,
+    floor_id: Optional[int],
+    zone_id: Optional[int],
+    preference: str,
+    now_utc: datetime,
+) -> dict:
+    cap_info = compute_window_capacity(db, lot, start_dt, end_dt, now_utc=now_utc)
+    lot_eligibility_error = _validate_lot_eligibility(lot, vehicle_type, start_dt, end_dt)
+
+    has_zones = db.query(ParkingZone.id).filter(ParkingZone.lot_id == lot.id).first() is not None
+    if not has_zones:
+        if zone_id is not None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Parking zone #{zone_id} was not found for facility '{lot.name}'.",
+            )
+        if floor_id is not None:
+            floor_exists = (
+                db.query(ParkingFloor.id)
+                .filter(ParkingFloor.id == floor_id, ParkingFloor.lot_id == lot.id)
+                .first()
+            )
+            if not floor_exists:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Parking floor #{floor_id} was not found for facility '{lot.name}'.",
+                )
+        available_spaces = cap_info["available_bookable_spaces"]
+        unavailable_reason = lot_eligibility_error
+        failure_status = 422 if lot_eligibility_error else None
+        if unavailable_reason is None and available_spaces < spaces_requested:
+            unavailable_reason = (
+                f"Only {available_spaces} of {cap_info['bookable_capacity']} bookable space(s) remain available "
+                f"for this time window ({spaces_requested} requested)."
+            )
+            failure_status = 409
+        return {
+            "has_floors_zones": False,
+            "allocation_mode": "facility_general",
+            "target_floor_id": None,
+            "target_zone_id": None,
+            "target_floor_name": None,
+            "target_zone_name": None,
+            "recommended_floor_id": None,
+            "recommended_zone_id": None,
+            "unit_price": float(lot.price_per_hour),
+            "bookable_capacity": cap_info["bookable_capacity"],
+            "max_overlapping_reserved": cap_info["max_overlapping_reserved"],
+            "available_bookable_spaces": available_spaces,
+            "overlapping_active_bookings": cap_info["overlapping_active_bookings"],
+            "unavailable_reason": unavailable_reason,
+            "failure_status": failure_status,
+            "floors": [],
+        }
+
+    evaluated = evaluate_facility_zones(
+        db,
+        lot,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        vehicle_type=vehicle_type,
+        spaces=spaces_requested,
+        preference=preference,
+        now_utc=now_utc,
+    )
+
+    zone_lookup: dict[int, dict] = {}
+    floor_lookup: dict[int, dict] = {}
+    floor_options: list[BookingFloorOption] = []
+    for fl in evaluated["floors"]:
+        floor_lookup[fl["id"]] = fl
+        zone_opts: list[BookingZoneOption] = []
+        for z in fl["zones"]:
+            zone_lookup[z["id"]] = z
+            zone_opts.append(
+                BookingZoneOption(
+                    id=z["id"],
+                    floor_id=z["floor_id"],
+                    floor_name=z["floor_name"],
+                    name=z["name"],
+                    zone_code=z["zone_code"],
+                    bookable_capacity=z["bookable_capacity"],
+                    available_bookable_spaces=z["available_bookable_spaces"],
+                    max_overlapping_reserved=z["reserved_spaces_now_or_window"],
+                    effective_price_per_hour=z["effective_price_per_hour"],
+                    supported_vehicles=z["supported_vehicles"],
+                    is_active=z["is_active"],
+                    availability_status=z["availability_status"],
+                    walking_distance_m=z["walking_distance_m"],
+                    entrance_name=z["entrance_name"],
+                    is_eligible=z["is_eligible_for_request"],
+                    ineligible_reason=z["ineligible_reason"],
+                    is_recommended=z["is_recommended"],
+                    recommendation_reasons=z["recommendation_reasons"],
+                    predicted_occupancy_rate=z["forecast"]["predicted_occupancy_rate"],
+                    prediction_source=z["forecast"]["availability_source"],
+                )
+            )
+        floor_options.append(
+            BookingFloorOption(
+                id=fl["id"],
+                name=fl["name"],
+                floor_code=fl["floor_code"],
+                level_order=fl["level_order"],
+                is_active=fl["is_active"],
+                available_bookable_spaces=fl["available_bookable_spaces"],
+                zones=zone_opts,
+            )
+        )
+
+    target_zone: Optional[dict] = None
+    allocation_mode = "auto_zone"
+    unavailable_reason: Optional[str] = lot_eligibility_error
+    failure_status: Optional[int] = 422 if lot_eligibility_error else None
+
+    if zone_id is not None:
+        if zone_id not in zone_lookup:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Parking zone #{zone_id} was not found in {lot.name}.",
+            )
+        z_dict = zone_lookup[zone_id]
+        if floor_id is not None and z_dict["floor_id"] != floor_id:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Zone '{z_dict['name']}' does not belong to floor #{floor_id}.",
+            )
+        allocation_mode = "selected_zone"
+        target_zone = z_dict
+        if unavailable_reason is None and not z_dict["is_eligible_for_request"]:
+            unavailable_reason = z_dict["ineligible_reason"]
+            if z_dict["available_bookable_spaces"] < spaces_requested and z_dict["is_active"] and z_dict["availability_status"] == "available":
+                failure_status = 409
+            else:
+                failure_status = 422
+        if unavailable_reason is None and cap_info["available_bookable_spaces"] < spaces_requested:
+            unavailable_reason = (
+                f"Facility bookable ceiling reached: only {cap_info['available_bookable_spaces']} space(s) remain across {lot.name}."
+            )
+            failure_status = 409
+    elif floor_id is not None:
+        if floor_id not in floor_lookup:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Parking floor #{floor_id} was not found in {lot.name}.",
+            )
+        fl_dict = floor_lookup[floor_id]
+        floor_eligible = [z for z in evaluated["ranked_eligible_zones"] if z["floor_id"] == floor_id]
+        allocation_mode = "auto_zone"
+        if unavailable_reason is None:
+            if not fl_dict["is_active"]:
+                unavailable_reason = f"Floor '{fl_dict['name']}' is currently inactive."
+                failure_status = 422
+            elif floor_eligible and cap_info["available_bookable_spaces"] >= spaces_requested:
+                target_zone = floor_eligible[0]
+            else:
+                unavailable_reason = (
+                    f"No active zone on floor '{fl_dict['name']}' has {spaces_requested} compatible {vehicle_type} "
+                    f"space(s) available for this window."
+                )
+                failure_status = 409
+    else:
+        allocation_mode = "auto_zone"
+        if unavailable_reason is None:
+            if evaluated["ranked_eligible_zones"] and cap_info["available_bookable_spaces"] >= spaces_requested:
+                target_zone = evaluated["ranked_eligible_zones"][0]
+            elif cap_info["available_bookable_spaces"] < spaces_requested:
+                unavailable_reason = (
+                    f"Only {cap_info['available_bookable_spaces']} of {cap_info['bookable_capacity']} bookable space(s) "
+                    f"remain available in {lot.name} ({spaces_requested} requested)."
+                )
+                failure_status = 409
+            else:
+                unavailable_reason = (
+                    f"No active zone in {lot.name} has {spaces_requested} compatible {vehicle_type} space(s) "
+                    f"available for this time window."
+                )
+                failure_status = 409
+
+    if target_zone is not None:
+        avail_spaces = min(target_zone["available_bookable_spaces"], cap_info["available_bookable_spaces"])
+        bookable_cap = target_zone["bookable_capacity"]
+        max_overlap = target_zone["reserved_spaces_now_or_window"]
+        unit_price = target_zone["effective_price_per_hour"]
+        sel_floor_id = target_zone["floor_id"]
+        sel_zone_id = target_zone["id"]
+        sel_floor_name = target_zone["floor_name"]
+        sel_zone_name = target_zone["name"]
+    else:
+        avail_spaces = 0 if unavailable_reason else cap_info["available_bookable_spaces"]
+        bookable_cap = cap_info["bookable_capacity"]
+        max_overlap = cap_info["max_overlapping_reserved"]
+        unit_price = float(lot.price_per_hour)
+        sel_floor_id = floor_id
+        sel_zone_id = zone_id
+        sel_floor_name = floor_lookup[floor_id]["name"] if floor_id in floor_lookup else None
+        sel_zone_name = None
+
+    return {
+        "has_floors_zones": True,
+        "allocation_mode": allocation_mode,
+        "target_floor_id": sel_floor_id,
+        "target_zone_id": sel_zone_id,
+        "target_floor_name": sel_floor_name,
+        "target_zone_name": sel_zone_name,
+        "recommended_floor_id": evaluated["recommended_floor_id"],
+        "recommended_zone_id": evaluated["recommended_zone_id"],
+        "unit_price": unit_price,
+        "bookable_capacity": bookable_cap,
+        "max_overlapping_reserved": max_overlap,
+        "available_bookable_spaces": avail_spaces,
+        "overlapping_active_bookings": cap_info["overlapping_active_bookings"],
+        "unavailable_reason": unavailable_reason,
+        "failure_status": failure_status,
+        "floors": floor_options,
+    }
+
+
 def get_booking_availability(
     db: Session,
     *,
@@ -698,6 +969,9 @@ def get_booking_availability(
     spaces_requested: int,
     user: Optional[User] = None,
     redeem_points: int = 0,
+    floor_id: Optional[int] = None,
+    zone_id: Optional[int] = None,
+    preference: str = "best_match",
 ) -> BookingAvailabilityResponse:
     lot = db.query(ParkingLot).filter(ParkingLot.id == lot_id).first()
     if not lot:
@@ -710,11 +984,23 @@ def get_booking_availability(
         raise HTTPException(status_code=422, detail=f"spaces must be between 1 and {MAX_SPACES_PER_BOOKING}.")
 
     start_dt, end_dt, duration_minutes = validate_booking_window(start_time_raw, end_time_raw)
-    cap_info = compute_window_capacity(db, lot, start_dt, end_dt)
+    now_utc = utc_now_naive()
+    alloc = _resolve_booking_allocation(
+        db,
+        lot,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        vehicle_type=vt,
+        spaces_requested=spaces_requested,
+        floor_id=floor_id,
+        zone_id=zone_id,
+        preference=preference,
+        now_utc=now_utc,
+    )
     db.commit()
 
     pricing = calculate_pricing_breakdown(
-        lot.price_per_hour,
+        alloc["unit_price"],
         duration_minutes,
         spaces_requested,
         membership_tier=user.membership_tier if user else "bronze",
@@ -722,15 +1008,6 @@ def get_booking_availability(
         user_points_balance=int(user.reward_points_balance or 0) if user else 0,
         strict_points=False,
     )
-    eligibility_error = _validate_lot_eligibility(lot, vt, start_dt, end_dt)
-    available_spaces = cap_info["available_bookable_spaces"]
-
-    unavailable_reason = eligibility_error
-    if unavailable_reason is None and available_spaces < spaces_requested:
-        unavailable_reason = (
-            f"Only {available_spaces} of {cap_info['bookable_capacity']} bookable space(s) remain available "
-            f"for this time window ({spaces_requested} requested)."
-        )
 
     policy_summary = get_cancellation_policy_summary()
     cfg = get_policy_config()
@@ -752,15 +1029,24 @@ def get_booking_availability(
         vehicle_type=vt,
         spaces_requested=spaces_requested,
         total_physical_capacity=int(lot.capacity),
-        bookable_capacity=cap_info["bookable_capacity"],
-        max_overlapping_reserved=cap_info["max_overlapping_reserved"],
-        available_bookable_spaces=available_spaces,
-        overlapping_active_bookings=cap_info["overlapping_active_bookings"],
-        is_bookable=unavailable_reason is None,
-        unavailable_reason=unavailable_reason,
+        bookable_capacity=alloc["bookable_capacity"],
+        max_overlapping_reserved=alloc["max_overlapping_reserved"],
+        available_bookable_spaces=alloc["available_bookable_spaces"],
+        overlapping_active_bookings=alloc["overlapping_active_bookings"],
+        is_bookable=alloc["unavailable_reason"] is None,
+        unavailable_reason=alloc["unavailable_reason"],
         pricing=pricing,
         free_cancellation_deadline=free_deadline.isoformat(),
         cancellation_policy=policy_summary,
+        has_floors_zones=alloc["has_floors_zones"],
+        allocation_mode=alloc["allocation_mode"],
+        selected_floor_id=alloc["target_floor_id"],
+        selected_zone_id=alloc["target_zone_id"],
+        selected_floor_name=alloc["target_floor_name"],
+        selected_zone_name=alloc["target_zone_name"],
+        recommended_floor_id=alloc["recommended_floor_id"],
+        recommended_zone_id=alloc["recommended_zone_id"],
+        floors=alloc["floors"],
     )
 
 
@@ -782,23 +1068,27 @@ def create_booking_hold(user: User, payload: BookingHoldRequest) -> BookingRecor
         if not locked_user:
             raise HTTPException(status_code=401, detail="Account no longer exists.")
 
-        eligibility_error = _validate_lot_eligibility(lot, payload.vehicle_type, start_dt, end_dt)
-        if eligibility_error:
-            raise HTTPException(status_code=422, detail=eligibility_error)
-
         now_utc = utc_now_naive()
-        cap_info = compute_window_capacity(tx_db, lot, start_dt, end_dt, now_utc=now_utc)
-        if cap_info["available_bookable_spaces"] < payload.spaces_reserved:
+        alloc = _resolve_booking_allocation(
+            tx_db,
+            lot,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            vehicle_type=payload.vehicle_type,
+            spaces_requested=payload.spaces_reserved,
+            floor_id=payload.floor_id,
+            zone_id=payload.zone_id,
+            preference=payload.preference,
+            now_utc=now_utc,
+        )
+        if alloc["unavailable_reason"]:
             raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"Insufficient bookable capacity for this window: {cap_info['available_bookable_spaces']} space(s) "
-                    f"available out of {cap_info['bookable_capacity']}, requested {payload.spaces_reserved}."
-                ),
+                status_code=alloc["failure_status"] or 409,
+                detail=alloc["unavailable_reason"],
             )
 
         pricing = calculate_pricing_breakdown(
-            lot.price_per_hour,
+            alloc["unit_price"],
             duration_minutes,
             payload.spaces_reserved,
             membership_tier=locked_user.membership_tier,
@@ -810,6 +1100,11 @@ def create_booking_hold(user: User, payload: BookingHoldRequest) -> BookingRecor
             booking_reference=_generate_booking_reference(tx_db),
             user_id=locked_user.id,
             lot_id=lot.id,
+            floor_id=alloc["target_floor_id"],
+            zone_id=alloc["target_zone_id"],
+            floor_name_snapshot=alloc["target_floor_name"],
+            zone_name_snapshot=alloc["target_zone_name"],
+            allocation_mode=alloc["allocation_mode"],
             vehicle_type=payload.vehicle_type,
             vehicle_number=payload.vehicle_number,
             spaces_reserved=payload.spaces_reserved,
@@ -1071,13 +1366,14 @@ def _record_cancellation_refund_and_ledger(
     lot: Optional[ParkingLot],
     fin: dict,
     now_utc: datetime,
+    gateway_refund: Optional[dict] = None,
 ) -> Optional[PaymentTransaction]:
     latest_charge = (
         tx_db.query(PaymentTransaction)
         .filter(
             PaymentTransaction.booking_id == booking.id,
             PaymentTransaction.transaction_type == "charge",
-            PaymentTransaction.status == "simulated_succeeded",
+            PaymentTransaction.status.in_(["simulated_succeeded", "razorpay_succeeded"]),
         )
         .order_by(PaymentTransaction.id.desc())
         .first()
@@ -1107,21 +1403,39 @@ def _record_cancellation_refund_and_ledger(
             detail=f"Refund or cancellation reversal has already been processed for booking {booking.booking_reference}.",
         )
 
-    refund_ref = f"TESTREF-{secrets.token_hex(6).upper()}"
+    is_rzp = latest_charge.gateway == "razorpay"
+    refund_mode = "razorpay_test" if is_rzp else "test_mode"
+    settlement_mode = "razorpay_test" if is_rzp else "test_simulated"
+    mode_label = "Razorpay Test Mode" if is_rzp else "Test-mode"
+
+    rzp_refund_id = str(gateway_refund["id"]) if gateway_refund and gateway_refund.get("id") else None
+    refund_ref = rzp_refund_id or f"TESTREF-{secrets.token_hex(6).upper()}"
     booking.refund_reference = refund_ref
+    refund_status = (
+        ("razorpay_refunded" if is_rzp else "simulated_refunded")
+        if fin["refund_amount_inr"] > 0
+        else ("razorpay_zero_refund" if is_rzp else "simulated_zero_refund")
+    )
     refund_tx = PaymentTransaction(
         booking_id=booking.id,
         user_id=booking.user_id,
         payment_reference=refund_ref,
         transaction_type="refund",
         parent_payment_id=latest_charge.id,
-        payment_mode="test_mode",
+        gateway="razorpay" if is_rzp else "internal_test",
+        gateway_order_id=latest_charge.gateway_order_id,
+        gateway_payment_id=latest_charge.gateway_payment_id,
+        gateway_refund_id=rzp_refund_id,
+        gateway_status="refunded" if (is_rzp and fin["refund_amount_inr"] > 0) else None,
+        amount_paise=int(round(fin["refund_amount_inr"] * 100)),
+        gateway_payload_json=sanitize_gateway_payload(gateway_refund) if gateway_refund else None,
+        payment_mode=refund_mode,
         payment_method=latest_charge.payment_method,
         parking_amount_inr=fin["parking_refund_inr"],
         convenience_fee_inr=fin["convenience_fee_refund_inr"],
         total_amount_inr=fin["refund_amount_inr"],
         currency="INR",
-        status="simulated_refunded" if fin["refund_amount_inr"] > 0 else "simulated_zero_refund",
+        status=refund_status,
         failure_reason=None,
         is_test_mode=True,
         created_at=now_utc,
@@ -1141,8 +1455,8 @@ def _record_cancellation_refund_and_ledger(
                 beneficiary_type="facility_owner",
                 amount_inr=-parking_amt,
                 currency="INR",
-                settlement_mode="test_simulated",
-                description=f"Test-mode parking charge reversal ({fin['cancellation_type']}) for {booking.booking_reference}",
+                settlement_mode=settlement_mode,
+                description=f"{mode_label} parking charge reversal ({fin['cancellation_type']}) for {booking.booking_reference}",
                 created_at=now_utc,
             )
         )
@@ -1158,8 +1472,8 @@ def _record_cancellation_refund_and_ledger(
                 beneficiary_type="facility_owner",
                 amount_inr=fin["cancellation_fee_inr"],
                 currency="INR",
-                settlement_mode="test_simulated",
-                description=f"Test-mode late cancellation fee ({fin['late_fee_rate_pct']}%, max ₹{fin['late_fee_max_inr']:.0f}) for {booking.booking_reference}",
+                settlement_mode=settlement_mode,
+                description=f"{mode_label} late cancellation fee ({fin['late_fee_rate_pct']}%, max ₹{fin['late_fee_max_inr']:.0f}) for {booking.booking_reference}",
                 created_at=now_utc,
             )
         )
@@ -1175,13 +1489,68 @@ def _record_cancellation_refund_and_ledger(
                 beneficiary_type="parkpulse_platform",
                 amount_inr=-fin["convenience_fee_refund_inr"],
                 currency="INR",
-                settlement_mode="test_simulated",
-                description=f"Test-mode fee reversal ({fin['cancellation_type']}) for {booking.booking_reference}",
+                settlement_mode=settlement_mode,
+                description=f"{mode_label} fee reversal ({fin['cancellation_type']}) for {booking.booking_reference}",
                 created_at=now_utc,
             )
         )
 
     return latest_charge
+
+
+def _execute_external_razorpay_refund_if_needed(
+    booking_id: int,
+    *,
+    actor: str,
+    user_id: int,
+    is_facility_issue: bool,
+) -> Optional[dict]:
+    check_db = SessionLocal()
+    try:
+        booking = check_db.query(Booking).filter(Booking.id == booking_id).first()
+        if not booking or booking.status != "confirmed":
+            return None
+        lot = check_db.query(ParkingLot).filter(ParkingLot.id == booking.lot_id).first()
+        if actor == "driver" and booking.user_id != user_id:
+            return None
+        if actor == "owner" and (not lot or lot.owner_id != user_id):
+            return None
+        charge = (
+            check_db.query(PaymentTransaction)
+            .filter(
+                PaymentTransaction.booking_id == booking.id,
+                PaymentTransaction.transaction_type == "charge",
+                PaymentTransaction.status == "razorpay_succeeded",
+            )
+            .order_by(PaymentTransaction.id.desc())
+            .first()
+        )
+        if not charge or charge.gateway != "razorpay" or not charge.gateway_payment_id:
+            return None
+        fin = _compute_cancellation_financials(
+            booking,
+            actor=actor,
+            now_local=datetime.now(),
+            is_facility_issue=is_facility_issue,
+        )
+        refund_amt = round(float(fin["refund_amount_inr"]), 2)
+        if refund_amt <= 0 or not get_razorpay_config()["enabled"]:
+            return None
+        rzp_payment_id = str(charge.gateway_payment_id)
+        booking_ref = booking.booking_reference
+        cancel_type = fin["cancellation_type"]
+    finally:
+        check_db.close()
+
+    return refund_razorpay_payment(
+        payment_id=rzp_payment_id,
+        amount_paise=int(round(refund_amt * 100)),
+        notes={
+            "booking_reference": booking_ref,
+            "cancellation_type": cancel_type,
+            "actor": actor,
+        },
+    )
 
 
 def get_cancellation_preview(db: Session, booking_id: int, user: User) -> CancellationPreviewResponse:
@@ -1205,6 +1574,10 @@ def get_cancellation_preview(db: Session, booking_id: int, user: User) -> Cancel
     fin = _compute_cancellation_financials(booking, actor=actor, now_local=now_local, is_facility_issue=(actor == "owner"))
     can_cancel = booking.status in {"held", "confirmed"}
     cannot_reason = None if can_cancel else f"Booking {booking.booking_reference} cannot be cancelled in status '{booking.status}'."
+    charge_tx = next(
+        (p for p in reversed(booking.payments or []) if p.transaction_type == "charge" and p.status in {"simulated_succeeded", "razorpay_succeeded"}),
+        None,
+    )
 
     return CancellationPreviewResponse(
         booking_id=booking.id,
@@ -1225,12 +1598,19 @@ def get_cancellation_preview(db: Session, booking_id: int, user: User) -> Cancel
         refund_amount_inr=fin["refund_amount_inr"],
         late_fee_rate_pct=fin["late_fee_rate_pct"],
         late_fee_max_inr=fin["late_fee_max_inr"],
-        payment_mode="test_mode",
+        payment_mode=charge_tx.payment_mode if charge_tx else "test_mode",
         policy_note=fin["policy_note"],
     )
 
 
 def cancel_booking(booking_id: int, user: User, reason: Optional[str] = None) -> BookingRecordResponse:
+    gateway_refund = _execute_external_razorpay_refund_if_needed(
+        booking_id,
+        actor="driver",
+        user_id=user.id,
+        is_facility_issue=False,
+    )
+
     def _tx(tx_db: Session) -> BookingRecordResponse:
         now_utc = utc_now_naive()
         now_local = datetime.now()
@@ -1275,6 +1655,7 @@ def cancel_booking(booking_id: int, user: User, reason: Optional[str] = None) ->
                 lot=lot,
                 fin=fin,
                 now_utc=now_utc,
+                gateway_refund=gateway_refund,
             )
 
         restore_redeemed_points(
@@ -1300,6 +1681,13 @@ def cancel_owner_booking(
     cleaned_reason = (reason or "").strip()
     if len(cleaned_reason) < 5:
         raise HTTPException(status_code=422, detail="Cancellation reason must be at least 5 characters.")
+
+    gateway_refund = _execute_external_razorpay_refund_if_needed(
+        booking_id,
+        actor="owner",
+        user_id=owner.id,
+        is_facility_issue=is_facility_issue,
+    )
 
     def _tx(tx_db: Session) -> BookingRecordResponse:
         now_utc = utc_now_naive()
@@ -1353,6 +1741,7 @@ def cancel_owner_booking(
                 lot=lot,
                 fin=fin,
                 now_utc=now_utc,
+                gateway_refund=gateway_refund,
             )
 
         existing_incident = (
@@ -1745,7 +2134,7 @@ def list_owner_ledger(db: Session, owner: User) -> OwnerLedgerResponse:
         owner_earnings_inr=owner_earnings,
         parkpulse_fees_inr=platform_fees,
         total_gross_inr=round(owner_earnings + platform_fees, 2),
-        settlement_notice="All amounts shown reflect simulated test-mode transactions only; no real settlement has occurred.",
+        settlement_notice="All amounts shown reflect Test Mode transactions (Razorpay Test Mode and/or Simulated Test Mode); no real money has been settled.",
         entries=entries,
     )
 
@@ -1895,3 +2284,656 @@ def checkout_owner_booking(owner: User, booking_id: int) -> BookingRecordRespons
         return serialize_booking(booking, lot=lot, for_owner=True, include_qr_token=False)
 
     return _run_atomic_tx(_tx)
+
+
+# --- Phase 7: Razorpay Test Mode Order, Verification, Failure & Webhook Handlers ---
+
+
+def get_payment_config() -> PaymentConfigResponse:
+    cfg = get_razorpay_config()
+    return PaymentConfigResponse(
+        razorpay_enabled=bool(cfg["enabled"]),
+        razorpay_key_id=cfg["key_id"],
+        razorpay_mode=str(cfg["mode"]),
+        fallback_simulated_enabled=True,
+        webhook_configured=bool(cfg["webhook_configured"]),
+        currency="INR",
+        test_mode_only=True,
+        notice=str(cfg["notice"]),
+    )
+
+
+def _confirm_booking_with_razorpay_tx(
+    tx_db: Session,
+    *,
+    booking: Booking,
+    lot: ParkingLot,
+    customer: Optional[User],
+    razorpay_order_id: str,
+    razorpay_payment_id: str,
+    razorpay_signature: Optional[str],
+    payment_method: str,
+    gateway_status: str,
+    remote_payload: Optional[dict],
+    now_utc: datetime,
+) -> BookingRecordResponse:
+    # Idempotency: already confirmed by the same Razorpay payment
+    existing_same_pay = (
+        tx_db.query(PaymentTransaction)
+        .filter(
+            PaymentTransaction.booking_id == booking.id,
+            PaymentTransaction.gateway_payment_id == razorpay_payment_id,
+            PaymentTransaction.status == "razorpay_succeeded",
+        )
+        .first()
+    )
+    if booking.status == "confirmed" and existing_same_pay:
+        return serialize_booking(booking, lot=lot, customer=customer, latest_payment=existing_same_pay)
+
+    if booking.status != "held":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Booking {booking.booking_reference} cannot be confirmed in status '{booking.status}'.",
+        )
+
+    if not lot.is_active:
+        raise HTTPException(status_code=409, detail="This facility was deactivated before payment completed.")
+
+    amount_paise = int(round(float(booking.total_amount_inr) * 100))
+
+    order_tx = (
+        tx_db.query(PaymentTransaction)
+        .filter(
+            PaymentTransaction.booking_id == booking.id,
+            PaymentTransaction.transaction_type == "charge",
+            PaymentTransaction.gateway == "razorpay",
+            PaymentTransaction.gateway_order_id == razorpay_order_id,
+        )
+        .order_by(PaymentTransaction.id.desc())
+        .first()
+    )
+
+    if order_tx is not None and order_tx.status == "order_created":
+        order_tx.payment_reference = razorpay_payment_id
+        order_tx.gateway_payment_id = razorpay_payment_id
+        order_tx.gateway_signature = razorpay_signature
+        order_tx.gateway_status = gateway_status
+        order_tx.amount_paise = amount_paise
+        order_tx.gateway_payload_json = sanitize_gateway_payload(remote_payload)
+        order_tx.payment_mode = "razorpay_test"
+        order_tx.payment_method = payment_method
+        order_tx.status = "razorpay_succeeded"
+        order_tx.failure_reason = None
+        payment = order_tx
+    else:
+        payment = PaymentTransaction(
+            booking_id=booking.id,
+            user_id=booking.user_id,
+            payment_reference=razorpay_payment_id,
+            transaction_type="charge",
+            gateway="razorpay",
+            gateway_order_id=razorpay_order_id,
+            gateway_payment_id=razorpay_payment_id,
+            gateway_signature=razorpay_signature,
+            gateway_status=gateway_status,
+            amount_paise=amount_paise,
+            gateway_payload_json=sanitize_gateway_payload(remote_payload),
+            payment_mode="razorpay_test",
+            payment_method=payment_method,
+            parking_amount_inr=booking.parking_amount_inr,
+            convenience_fee_inr=booking.convenience_fee_inr,
+            total_amount_inr=booking.total_amount_inr,
+            currency="INR",
+            status="razorpay_succeeded",
+            failure_reason=None,
+            is_test_mode=True,
+            created_at=now_utc,
+        )
+        tx_db.add(payment)
+        tx_db.flush()
+
+    qr_token = booking.qr_token or _generate_qr_token(tx_db)
+    booking.status = "confirmed"
+    booking.hold_expires_at = None
+    booking.qr_token = qr_token
+    booking.updated_at = now_utc
+
+    existing_ledger = (
+        tx_db.query(LedgerEntry.id)
+        .filter(
+            LedgerEntry.booking_id == booking.id,
+            LedgerEntry.entry_type.in_(["owner_earning", "parkpulse_convenience_fee"]),
+        )
+        .first()
+    )
+    if not existing_ledger:
+        tx_db.add(
+            LedgerEntry(
+                booking_id=booking.id,
+                payment_id=payment.id,
+                lot_id=lot.id,
+                owner_id=lot.owner_id,
+                entry_type="owner_earning",
+                beneficiary_type="facility_owner",
+                amount_inr=round(float(booking.parking_amount_inr), 2),
+                currency="INR",
+                settlement_mode="razorpay_test",
+                description=f"Razorpay Test Mode parking charges for {booking.booking_reference} ({lot.name})",
+                created_at=now_utc,
+            )
+        )
+        tx_db.add(
+            LedgerEntry(
+                booking_id=booking.id,
+                payment_id=payment.id,
+                lot_id=lot.id,
+                owner_id=lot.owner_id,
+                entry_type="parkpulse_convenience_fee",
+                beneficiary_type="parkpulse_platform",
+                amount_inr=round(float(booking.convenience_fee_inr), 2),
+                currency="INR",
+                settlement_mode="razorpay_test",
+                description=f"Razorpay Test Mode ParkPulse convenience fee for {booking.booking_reference}",
+                created_at=now_utc,
+            )
+        )
+    tx_db.flush()
+    return serialize_booking(booking, lot=lot, customer=customer, latest_payment=payment)
+
+
+def create_razorpay_order_for_booking(user: User, booking_id: int) -> RazorpayOrderCreateResponse:
+    key_id, _key_secret = require_razorpay_credentials()
+
+    def _prepare_tx(tx_db: Session) -> dict:
+        now_utc = utc_now_naive()
+        booking_q = tx_db.query(Booking).filter(Booking.id == booking_id)
+        if DB_ENGINE_NAME != "sqlite":
+            booking_q = booking_q.with_for_update()
+        booking = booking_q.first()
+        if not booking:
+            raise HTTPException(status_code=404, detail=f"Booking #{booking_id} was not found.")
+        if booking.user_id != user.id:
+            raise HTTPException(status_code=403, detail="You can only pay for your own bookings.")
+
+        lot = tx_db.query(ParkingLot).filter(ParkingLot.id == booking.lot_id).first()
+        if not lot:
+            raise HTTPException(status_code=404, detail="Associated parking facility no longer exists.")
+
+        if booking.status == "held" and booking.hold_expires_at and booking.hold_expires_at <= now_utc:
+            booking.status = "expired"
+            booking.updated_at = now_utc
+            restore_redeemed_points(tx_db, booking=booking, reason_label="hold expired", now_utc=now_utc)
+            tx_db.flush()
+            raise HTTPException(
+                status_code=410,
+                detail="Your temporary booking hold expired. Please check availability and create a new hold.",
+            )
+
+        if booking.status != "held":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Booking {booking.booking_reference} cannot start payment in status '{booking.status}'.",
+            )
+        if not lot.is_active:
+            raise HTTPException(status_code=409, detail="This facility was paused by the owner.")
+
+        amount_paise = int(round(float(booking.total_amount_inr) * 100))
+        if amount_paise < 100:
+            raise HTTPException(
+                status_code=422,
+                detail="Razorpay requires a minimum payable amount of ₹1.00 (100 paise).",
+            )
+
+        existing_order = (
+            tx_db.query(PaymentTransaction)
+            .filter(
+                PaymentTransaction.booking_id == booking.id,
+                PaymentTransaction.transaction_type == "charge",
+                PaymentTransaction.gateway == "razorpay",
+                PaymentTransaction.status == "order_created",
+                PaymentTransaction.amount_paise == amount_paise,
+            )
+            .order_by(PaymentTransaction.id.desc())
+            .first()
+        )
+        return {
+            "booking_id": booking.id,
+            "booking_reference": booking.booking_reference,
+            "amount_paise": amount_paise,
+            "amount_inr": round(float(booking.total_amount_inr), 2),
+            "parking_amount_inr": round(float(booking.parking_amount_inr), 2),
+            "convenience_fee_inr": round(float(booking.convenience_fee_inr), 2),
+            "lot_id": lot.id,
+            "lot_name": lot.name,
+            "hold_expires_at": _as_utc_aware(booking.hold_expires_at),
+            "existing_order_id": existing_order.gateway_order_id if existing_order else None,
+        }
+
+    prep = _run_atomic_tx(_prepare_tx)
+    order_id = prep["existing_order_id"]
+
+    if not order_id:
+        order_data = create_razorpay_order(
+            amount_paise=prep["amount_paise"],
+            currency="INR",
+            receipt=prep["booking_reference"],
+            notes={
+                "booking_id": prep["booking_id"],
+                "booking_reference": prep["booking_reference"],
+                "lot_id": prep["lot_id"],
+                "lot_name": prep["lot_name"],
+                "user_id": user.id,
+                "parking_amount_inr": prep["parking_amount_inr"],
+                "convenience_fee_inr": prep["convenience_fee_inr"],
+            },
+        )
+        order_id = str(order_data["id"])
+
+        def _save_order_tx(tx_db: Session) -> None:
+            now_utc = utc_now_naive()
+            booking = tx_db.query(Booking).filter(Booking.id == booking_id).first()
+            if not booking:
+                return
+            dup = (
+                tx_db.query(PaymentTransaction.id)
+                .filter(
+                    PaymentTransaction.booking_id == booking.id,
+                    PaymentTransaction.gateway_order_id == order_id,
+                )
+                .first()
+            )
+            if dup:
+                return
+            tx_db.add(
+                PaymentTransaction(
+                    booking_id=booking.id,
+                    user_id=user.id,
+                    payment_reference=order_id,
+                    transaction_type="charge",
+                    gateway="razorpay",
+                    gateway_order_id=order_id,
+                    gateway_status=str(order_data.get("status") or "created"),
+                    amount_paise=prep["amount_paise"],
+                    gateway_payload_json=sanitize_gateway_payload(order_data),
+                    payment_mode="razorpay_test",
+                    payment_method="razorpay_checkout",
+                    parking_amount_inr=booking.parking_amount_inr,
+                    convenience_fee_inr=booking.convenience_fee_inr,
+                    total_amount_inr=booking.total_amount_inr,
+                    currency="INR",
+                    status="order_created",
+                    failure_reason=None,
+                    is_test_mode=True,
+                    created_at=now_utc,
+                )
+            )
+
+        _run_atomic_tx(_save_order_tx)
+
+    return RazorpayOrderCreateResponse(
+        booking_id=prep["booking_id"],
+        booking_reference=prep["booking_reference"],
+        order_id=order_id,
+        amount_paise=prep["amount_paise"],
+        amount_inr=prep["amount_inr"],
+        currency="INR",
+        key_id=key_id,
+        is_test_mode=True,
+        facility_name=prep["lot_name"],
+        description=f"Parking reservation {prep['booking_reference']} at {prep['lot_name']}",
+        customer_name=user.name,
+        customer_email=user.email,
+        parking_amount_inr=prep["parking_amount_inr"],
+        convenience_fee_inr=prep["convenience_fee_inr"],
+        hold_expires_at=prep["hold_expires_at"],
+    )
+
+
+def verify_and_confirm_razorpay_payment(
+    user: User,
+    payload: RazorpayVerifyRequest,
+) -> BookingRecordResponse:
+    _key_id, key_secret = require_razorpay_credentials()
+
+    sig_valid = verify_checkout_signature(
+        order_id=payload.razorpay_order_id,
+        payment_id=payload.razorpay_payment_id,
+        signature=payload.razorpay_signature,
+        key_secret=key_secret,
+    )
+    if not sig_valid:
+        def _record_bad_sig(tx_db: Session) -> None:
+            booking = tx_db.query(Booking).filter(Booking.id == payload.booking_id).first()
+            if booking and booking.user_id == user.id:
+                tx_db.add(
+                    PaymentTransaction(
+                        booking_id=booking.id,
+                        user_id=user.id,
+                        payment_reference=f"RZPFAIL-{secrets.token_hex(5).upper()}",
+                        transaction_type="charge",
+                        gateway="razorpay",
+                        gateway_order_id=payload.razorpay_order_id,
+                        gateway_payment_id=payload.razorpay_payment_id,
+                        gateway_status="signature_mismatch",
+                        amount_paise=int(round(float(booking.total_amount_inr) * 100)),
+                        payment_mode="razorpay_test",
+                        payment_method="razorpay_checkout",
+                        parking_amount_inr=booking.parking_amount_inr,
+                        convenience_fee_inr=booking.convenience_fee_inr,
+                        total_amount_inr=booking.total_amount_inr,
+                        currency="INR",
+                        status="razorpay_failed",
+                        failure_reason="Razorpay HMAC-SHA256 payment signature verification failed.",
+                        is_test_mode=True,
+                        created_at=utc_now_naive(),
+                    )
+                )
+
+        _run_atomic_tx(_record_bad_sig)
+        raise HTTPException(
+            status_code=400,
+            detail="Razorpay payment signature verification failed.",
+        )
+
+    remote_payment = fetch_razorpay_payment(payload.razorpay_payment_id)
+    payment_method = "razorpay_checkout"
+    gateway_status = "captured"
+    if remote_payment is not None:
+        if remote_payment.get("order_id") and str(remote_payment.get("order_id")) != payload.razorpay_order_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Razorpay payment order ID mismatch.",
+            )
+        remote_status = str(remote_payment.get("status") or "").lower()
+        if remote_status in {"failed"}:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Razorpay reports payment failed: {remote_payment.get('error_description') or 'declined'}.",
+            )
+        if remote_status:
+            gateway_status = remote_status
+        if remote_payment.get("method"):
+            payment_method = f"razorpay_{str(remote_payment['method']).lower()}"
+
+    def _tx(tx_db: Session) -> BookingRecordResponse:
+        now_utc = utc_now_naive()
+        booking_q = tx_db.query(Booking).filter(Booking.id == payload.booking_id)
+        if DB_ENGINE_NAME != "sqlite":
+            booking_q = booking_q.with_for_update()
+        booking = booking_q.first()
+        if not booking:
+            raise HTTPException(status_code=404, detail=f"Booking #{payload.booking_id} was not found.")
+        if booking.user_id != user.id:
+            raise HTTPException(status_code=403, detail="You can only confirm your own bookings.")
+
+        lot = tx_db.query(ParkingLot).filter(ParkingLot.id == booking.lot_id).first()
+        if not lot:
+            raise HTTPException(status_code=404, detail="Associated parking facility no longer exists.")
+
+        expected_paise = int(round(float(booking.total_amount_inr) * 100))
+        if remote_payment is not None and remote_payment.get("amount") is not None:
+            if int(remote_payment["amount"]) != expected_paise:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Razorpay paid amount does not match booking total.",
+                )
+
+        order_belongs = (
+            tx_db.query(PaymentTransaction.id)
+            .filter(
+                PaymentTransaction.booking_id == booking.id,
+                PaymentTransaction.gateway == "razorpay",
+                PaymentTransaction.gateway_order_id == payload.razorpay_order_id,
+            )
+            .first()
+        )
+        if not order_belongs:
+            raise HTTPException(
+                status_code=400,
+                detail="Razorpay order ID does not match this booking.",
+            )
+
+        if booking.status == "held" and booking.hold_expires_at and booking.hold_expires_at <= now_utc:
+            # Check idempotency first if webhook already confirmed
+            booking.status = "expired"
+            booking.updated_at = now_utc
+            restore_redeemed_points(tx_db, booking=booking, reason_label="hold expired", now_utc=now_utc)
+            tx_db.flush()
+            raise HTTPException(
+                status_code=410,
+                detail="Your temporary booking hold expired before verification completed.",
+            )
+
+        return _confirm_booking_with_razorpay_tx(
+            tx_db,
+            booking=booking,
+            lot=lot,
+            customer=user,
+            razorpay_order_id=payload.razorpay_order_id,
+            razorpay_payment_id=payload.razorpay_payment_id,
+            razorpay_signature=payload.razorpay_signature,
+            payment_method=payment_method,
+            gateway_status=gateway_status,
+            remote_payload=remote_payment,
+            now_utc=now_utc,
+        )
+
+    return _run_atomic_tx(_tx)
+
+
+def record_razorpay_payment_failure(
+    user: User,
+    payload: RazorpayFailRequest,
+) -> BookingRecordResponse:
+    def _tx(tx_db: Session) -> BookingRecordResponse:
+        now_utc = utc_now_naive()
+        booking_q = tx_db.query(Booking).filter(Booking.id == payload.booking_id)
+        if DB_ENGINE_NAME != "sqlite":
+            booking_q = booking_q.with_for_update()
+        booking = booking_q.first()
+        if not booking:
+            raise HTTPException(status_code=404, detail=f"Booking #{payload.booking_id} was not found.")
+        if booking.user_id != user.id:
+            raise HTTPException(status_code=403, detail="You can only update your own bookings.")
+
+        lot = tx_db.query(ParkingLot).filter(ParkingLot.id == booking.lot_id).first()
+        if not lot:
+            raise HTTPException(status_code=404, detail="Associated parking facility no longer exists.")
+
+        if booking.status in {"confirmed", "checked_in", "completed"}:
+            return serialize_booking(booking, lot=lot, customer=user)
+
+        reason = (payload.error_description or payload.error_code or "Razorpay Test Mode payment failed or was declined.").strip()[:255]
+        fail_ref = payload.razorpay_payment_id or f"RZPFAIL-{secrets.token_hex(5).upper()}"
+
+        existing_fail = (
+            tx_db.query(PaymentTransaction)
+            .filter(
+                PaymentTransaction.booking_id == booking.id,
+                PaymentTransaction.payment_reference == fail_ref,
+            )
+            .first()
+        )
+        if not existing_fail:
+            tx_db.add(
+                PaymentTransaction(
+                    booking_id=booking.id,
+                    user_id=user.id,
+                    payment_reference=fail_ref,
+                    transaction_type="charge",
+                    gateway="razorpay",
+                    gateway_order_id=payload.razorpay_order_id,
+                    gateway_payment_id=payload.razorpay_payment_id,
+                    gateway_status="failed",
+                    amount_paise=int(round(float(booking.total_amount_inr) * 100)),
+                    payment_mode="razorpay_test",
+                    payment_method="razorpay_checkout",
+                    parking_amount_inr=booking.parking_amount_inr,
+                    convenience_fee_inr=booking.convenience_fee_inr,
+                    total_amount_inr=booking.total_amount_inr,
+                    currency="INR",
+                    status="razorpay_failed",
+                    failure_reason=reason,
+                    is_test_mode=True,
+                    created_at=now_utc,
+                )
+            )
+
+        if payload.release_hold and booking.status == "held":
+            booking.status = "failed"
+            booking.hold_expires_at = None
+            booking.updated_at = now_utc
+            restore_redeemed_points(tx_db, booking=booking, reason_label="payment failed", now_utc=now_utc)
+
+        tx_db.flush()
+        return serialize_booking(booking, lot=lot, customer=user)
+
+    return _run_atomic_tx(_tx)
+
+
+def handle_razorpay_webhook(
+    raw_body: bytes,
+    signature: str,
+    event_id: Optional[str] = None,
+) -> dict:
+    cfg = get_razorpay_config()
+    webhook_secret = cfg.get("webhook_secret")
+    if not webhook_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="RAZORPAY_WEBHOOK_SECRET is not configured on the server.",
+        )
+
+    if not verify_webhook_signature(
+        raw_body=raw_body,
+        signature=signature,
+        webhook_secret=str(webhook_secret),
+    ):
+        raise HTTPException(status_code=400, detail="Invalid Razorpay webhook signature.")
+
+    try:
+        import json as _json
+        body = _json.loads(raw_body.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON webhook payload.") from exc
+
+    event_type = str(body.get("event") or "unknown")
+    payload_obj = body.get("payload") or {}
+    payment_entity = (payload_obj.get("payment") or {}).get("entity") or {}
+    order_entity = (payload_obj.get("order") or {}).get("entity") or {}
+    refund_entity = (payload_obj.get("refund") or {}).get("entity") or {}
+
+    rzp_order_id = payment_entity.get("order_id") or order_entity.get("id")
+    rzp_payment_id = payment_entity.get("id") or refund_entity.get("payment_id")
+    rzp_refund_id = refund_entity.get("id")
+    notes = payment_entity.get("notes") or order_entity.get("notes") or {}
+
+    def _tx(tx_db: Session) -> dict:
+        now_utc = utc_now_naive()
+        if event_id:
+            dup = (
+                tx_db.query(PaymentWebhookEvent)
+                .filter(PaymentWebhookEvent.event_id == event_id)
+                .first()
+            )
+            if dup:
+                return {"received": True, "status": "already_processed", "event": event_type}
+
+        booking: Optional[Booking] = None
+        if rzp_order_id:
+            order_tx = (
+                tx_db.query(PaymentTransaction)
+                .filter(PaymentTransaction.gateway_order_id == str(rzp_order_id))
+                .order_by(PaymentTransaction.id.desc())
+                .first()
+            )
+            if order_tx:
+                booking = tx_db.query(Booking).filter(Booking.id == order_tx.booking_id).first()
+        if booking is None and isinstance(notes, dict) and notes.get("booking_id"):
+            try:
+                booking = tx_db.query(Booking).filter(Booking.id == int(notes["booking_id"])).first()
+            except (TypeError, ValueError):
+                booking = None
+
+        proc_status = "ignored"
+        if event_type in {"payment.captured", "order.paid"} and booking and rzp_order_id and rzp_payment_id:
+            lot = tx_db.query(ParkingLot).filter(ParkingLot.id == booking.lot_id).first()
+            if booking.status == "held" and lot and lot.is_active:
+                method = f"razorpay_{str(payment_entity.get('method') or 'checkout').lower()}"
+                _confirm_booking_with_razorpay_tx(
+                    tx_db,
+                    booking=booking,
+                    lot=lot,
+                    customer=booking.user,
+                    razorpay_order_id=str(rzp_order_id),
+                    razorpay_payment_id=str(rzp_payment_id),
+                    razorpay_signature="webhook_verified",
+                    payment_method=method,
+                    gateway_status=str(payment_entity.get("status") or "captured"),
+                    remote_payload=payment_entity,
+                    now_utc=now_utc,
+                )
+                proc_status = "confirmed_via_webhook"
+            elif booking.status == "confirmed":
+                proc_status = "already_confirmed"
+        elif event_type == "payment.failed" and booking and rzp_payment_id:
+            dup_fail = (
+                tx_db.query(PaymentTransaction.id)
+                .filter(PaymentTransaction.payment_reference == str(rzp_payment_id))
+                .first()
+            )
+            if not dup_fail:
+                tx_db.add(
+                    PaymentTransaction(
+                        booking_id=booking.id,
+                        user_id=booking.user_id,
+                        payment_reference=str(rzp_payment_id),
+                        transaction_type="charge",
+                        gateway="razorpay",
+                        gateway_order_id=str(rzp_order_id) if rzp_order_id else None,
+                        gateway_payment_id=str(rzp_payment_id),
+                        gateway_status="failed",
+                        amount_paise=int(round(float(booking.total_amount_inr) * 100)),
+                        gateway_payload_json=sanitize_gateway_payload(payment_entity),
+                        payment_mode="razorpay_test",
+                        payment_method=f"razorpay_{str(payment_entity.get('method') or 'checkout').lower()}",
+                        parking_amount_inr=booking.parking_amount_inr,
+                        convenience_fee_inr=booking.convenience_fee_inr,
+                        total_amount_inr=booking.total_amount_inr,
+                        currency="INR",
+                        status="razorpay_failed",
+                        failure_reason=str(payment_entity.get("error_description") or "Payment failed (webhook)")[:255],
+                        is_test_mode=True,
+                        created_at=now_utc,
+                    )
+                )
+            proc_status = "failure_recorded"
+        elif event_type in {"refund.processed", "refund.created"} and rzp_refund_id:
+            ref_tx = (
+                tx_db.query(PaymentTransaction)
+                .filter(PaymentTransaction.gateway_refund_id == str(rzp_refund_id))
+                .first()
+            )
+            if ref_tx:
+                ref_tx.gateway_status = str(refund_entity.get("status") or "processed")
+                proc_status = "refund_synced"
+
+        tx_db.add(
+            PaymentWebhookEvent(
+                event_id=event_id,
+                event_type=event_type,
+                gateway="razorpay",
+                gateway_order_id=str(rzp_order_id) if rzp_order_id else None,
+                gateway_payment_id=str(rzp_payment_id) if rzp_payment_id else None,
+                gateway_refund_id=str(rzp_refund_id) if rzp_refund_id else None,
+                signature_verified=True,
+                processing_status=proc_status,
+                payload_json=sanitize_gateway_payload(payment_entity or order_entity or refund_entity),
+                created_at=now_utc,
+            )
+        )
+        tx_db.flush()
+        return {"received": True, "status": proc_status, "event": event_type}
+
+    return _run_atomic_tx(_tx)
+

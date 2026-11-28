@@ -15,13 +15,23 @@ from sqlalchemy import desc, func
 from sqlalchemy.orm import Session
 
 from backend.database import DATA_DIR
-from backend.models import HistoricalOccupancy, ModelMetric, OccupancyRecord, ParkingLot, Prediction
+from backend.models import (
+    HistoricalOccupancy,
+    ModelMetric,
+    OccupancyRecord,
+    ParkingFloor,
+    ParkingLot,
+    ParkingZone,
+    Prediction,
+    ZoneHistoricalOccupancy,
+)
 
 EVALUATION_NOTICE = (
     "Evaluated on simulated historical parking data. Predictions may differ from actual availability."
 )
 MODEL_VERSION = "lgbm-v1.0"
 MIN_LOT_HISTORY_ROWS = 96  # At least 24 hours of 15-min intervals required for meaningful prediction
+MIN_ZONE_HISTORY_ROWS = 48  # Minimum real zone telemetry samples required before surfacing zone forecast
 FEATURE_COLS = [
     "lot_id",
     "capacity",
@@ -808,3 +818,217 @@ def build_24h_forecast_curve(
             }
         )
     return points
+
+
+def predict_for_zone(
+    db: Session,
+    lot: ParkingLot,
+    floor: ParkingFloor,
+    zone: ParkingZone,
+    arrival_time: datetime,
+) -> dict:
+    """Forecast occupancy for a specific zone strictly from real zone-level telemetry.
+
+    Returns availability_source='Unknown' and predicted_occupancy_rate=None whenever
+    insufficient zone telemetry exists—never fabricates or copies lot-level averages as zone data.
+    """
+    rows = (
+        db.query(ZoneHistoricalOccupancy)
+        .filter(ZoneHistoricalOccupancy.zone_id == zone.id)
+        .order_by(ZoneHistoricalOccupancy.timestamp.asc())
+        .all()
+    )
+    sample_count = len(rows)
+    if sample_count < MIN_ZONE_HISTORY_ROWS:
+        return {
+            "predicted_occupied_slots": None,
+            "predicted_free_slots": None,
+            "predicted_occupancy_rate": None,
+            "availability_source": "Unknown",
+            "data_label": (
+                "No zone-level telemetry yet"
+                if sample_count == 0
+                else f"Insufficient zone telemetry ({sample_count}/{MIN_ZONE_HISTORY_ROWS} samples)"
+            ),
+            "sample_count": sample_count,
+            "is_crowded": False,
+        }
+
+    target_hour = arrival_time.hour
+    target_dow = arrival_time.weekday()
+    target_bin = (arrival_time.minute // 15) * 15
+    target_weekend = 1 if target_dow >= 5 else 0
+
+    pred_rate: Optional[float] = None
+    source_label = "Baseline"
+
+    if sample_count >= MIN_LOT_HISTORY_ROWS:
+        df = pd.DataFrame(
+            [
+                {
+                    "hour": r.hour,
+                    "minute_bin": r.minute_bin,
+                    "day_of_week": r.day_of_week,
+                    "is_weekend": int(bool(r.is_weekend)),
+                    "hour_sin": math.sin(2.0 * math.pi * r.hour / 24.0),
+                    "hour_cos": math.cos(2.0 * math.pi * r.hour / 24.0),
+                    "dow_sin": math.sin(2.0 * math.pi * r.day_of_week / 7.0),
+                    "dow_cos": math.cos(2.0 * math.pi * r.day_of_week / 7.0),
+                    "occupancy_rate": float(r.occupancy_rate),
+                }
+                for r in rows
+            ]
+        )
+        feat_cols = ["hour", "minute_bin", "day_of_week", "is_weekend", "hour_sin", "hour_cos", "dow_sin", "dow_cos"]
+        split_idx = max(24, int(len(df) * 0.8))
+        train_df = df.iloc[:split_idx]
+        test_df = df.iloc[split_idx:]
+        if len(test_df) >= 8:
+            model = lgb.LGBMRegressor(
+                n_estimators=60,
+                learning_rate=0.08,
+                num_leaves=15,
+                min_child_samples=8,
+                random_state=42,
+                verbose=-1,
+                n_jobs=1,
+            )
+            model.fit(train_df[feat_cols], train_df["occupancy_rate"])
+            test_preds = np.clip(model.predict(test_df[feat_cols]), 0.0, 1.0)
+            model_mae = float(mean_absolute_error(test_df["occupancy_rate"], test_preds))
+            hour_mean = train_df.groupby("hour")["occupancy_rate"].mean().to_dict()
+            global_mean = float(train_df["occupancy_rate"].mean())
+            base_preds = [hour_mean.get(int(h), global_mean) for h in test_df["hour"]]
+            base_mae = float(mean_absolute_error(test_df["occupancy_rate"], base_preds))
+            if model_mae <= base_mae:
+                full_model = lgb.LGBMRegressor(
+                    n_estimators=60,
+                    learning_rate=0.08,
+                    num_leaves=15,
+                    min_child_samples=8,
+                    random_state=42,
+                    verbose=-1,
+                    n_jobs=1,
+                )
+                full_model.fit(df[feat_cols], df["occupancy_rate"])
+                x_inf = pd.DataFrame(
+                    [
+                        {
+                            "hour": target_hour,
+                            "minute_bin": target_bin,
+                            "day_of_week": target_dow,
+                            "is_weekend": target_weekend,
+                            "hour_sin": math.sin(2.0 * math.pi * target_hour / 24.0),
+                            "hour_cos": math.cos(2.0 * math.pi * target_hour / 24.0),
+                            "dow_sin": math.sin(2.0 * math.pi * target_dow / 7.0),
+                            "dow_cos": math.cos(2.0 * math.pi * target_dow / 7.0),
+                        }
+                    ]
+                )
+                pred_rate = float(np.clip(full_model.predict(x_inf)[0], 0.0, 1.0))
+                source_label = "Predicted"
+
+    if pred_rate is None:
+        exact_bin = [
+            float(r.occupancy_rate)
+            for r in rows
+            if r.day_of_week == target_dow and r.hour == target_hour
+        ]
+        same_hour = [float(r.occupancy_rate) for r in rows if r.hour == target_hour]
+        pool = exact_bin or same_hour or [float(r.occupancy_rate) for r in rows]
+        pred_rate = float(np.clip(sum(pool) / max(len(pool), 1), 0.0, 1.0))
+        source_label = "Baseline"
+
+    zone_cap = max(1, int(zone.total_capacity))
+    pred_occ = int(round(pred_rate * zone_cap))
+    pred_free = max(0, zone_cap - pred_occ)
+    sources = sorted({r.source_type for r in rows})
+    return {
+        "predicted_occupied_slots": pred_occ,
+        "predicted_free_slots": pred_free,
+        "predicted_occupancy_rate": round(pred_rate, 4),
+        "availability_source": source_label,
+        "data_label": f"Zone telemetry ({', '.join(sources)})",
+        "sample_count": sample_count,
+        "is_crowded": pred_rate >= 0.75,
+    }
+
+
+def summarize_zone_demand_insights(
+    db: Session,
+    lot: ParkingLot,
+    floor_rows: list[dict],
+    arrival_time: datetime,
+) -> dict:
+    """Build honest floor & zone demand insights without fabricating missing zone history."""
+    lot_pred = predict_for_lot(db, lot, arrival_time, persist=False)
+    fac_rate = lot_pred.get("predicted_occupancy_rate")
+    fac_source = lot_pred.get("availability_source", "Unknown")
+
+    zone_items = [z for fl in floor_rows for z in fl.get("zones", [])]
+    telemetry_zones = [
+        z for z in zone_items if z["forecast"]["predicted_occupancy_rate"] is not None
+    ]
+
+    if not telemetry_zones:
+        return {
+            "has_sufficient_zone_telemetry": False,
+            "facility_forecast_occupancy_rate": fac_rate,
+            "facility_forecast_source": fac_source,
+            "crowded_floors": [],
+            "high_demand_zones": [],
+            "less_crowded_alternatives": [],
+            "summary_message": (
+                "No zone-level historical telemetry recorded yet; per-zone forecasts are marked Unknown. "
+                "Zone selection uses real-time confirmed owner bookable capacity."
+            ),
+        }
+
+    crowded_floors: list[str] = []
+    for fl in floor_rows:
+        fl_rates = [
+            z["forecast"]["predicted_occupancy_rate"]
+            for z in fl.get("zones", [])
+            if z["forecast"]["predicted_occupancy_rate"] is not None
+        ]
+        if fl_rates and (sum(fl_rates) / len(fl_rates)) >= 0.70:
+            crowded_floors.append(fl["name"])
+
+    sorted_by_demand = sorted(
+        telemetry_zones,
+        key=lambda z: z["forecast"]["predicted_occupancy_rate"],
+        reverse=True,
+    )
+    high_demand = [
+        f"{z['floor_name']} · {z['name']} ({round(z['forecast']['predicted_occupancy_rate'] * 100)}%)"
+        for z in sorted_by_demand
+        if z["forecast"]["predicted_occupancy_rate"] >= 0.70
+    ]
+    less_crowded = [
+        f"{z['floor_name']} · {z['name']} ({round(z['forecast']['predicted_occupancy_rate'] * 100)}%)"
+        for z in reversed(sorted_by_demand)
+        if z["forecast"]["predicted_occupancy_rate"] < 0.70
+        and z.get("is_active")
+        and z.get("availability_status") == "available"
+    ][:3]
+
+    if high_demand and less_crowded:
+        msg = (
+            f"High predicted demand in {', '.join(high_demand[:2])}. "
+            f"Less crowded alternatives: {', '.join(less_crowded[:2])}."
+        )
+    elif high_demand:
+        msg = f"High predicted demand detected in {', '.join(high_demand[:2])}."
+    else:
+        msg = "Zone telemetry indicates balanced predicted demand across monitored zones."
+
+    return {
+        "has_sufficient_zone_telemetry": True,
+        "facility_forecast_occupancy_rate": fac_rate,
+        "facility_forecast_source": fac_source,
+        "crowded_floors": crowded_floors,
+        "high_demand_zones": high_demand,
+        "less_crowded_alternatives": less_crowded,
+        "summary_message": msg,
+    }
+
