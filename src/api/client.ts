@@ -1,12 +1,54 @@
 import type {
+  AuthResponse,
+  AuthUser,
+  BookingAvailabilityResponse,
+  BookingHoldPayload,
+  BookingPayPayload,
+  BookingRecord,
+  CancellationPolicySummary,
+  CancellationPreviewResponse,
+  CustomerLoyaltyProfileResponse,
+  DashboardMetricsResponse,
+  DiscoverParams,
+  DiscoverResponse,
+  DriverBookingsListResponse,
   LotDetailResponse,
+  LoyaltyPolicySummary,
+  OwnerBookingsListResponse,
+  OwnerDashboardResponse,
+  OwnerFacility,
+  OwnerFacilityPayload,
+  OwnerIncidentsResponse,
+  OwnerLedgerResponse,
+  OwnerQrVerifyResponse,
+  OwnerRetentionResponse,
   ParkingLot,
   PipelineRunResult,
   PipelineStatus,
+  PredictResponse,
+  QrActionType,
   SearchPayload,
   SearchRecord,
+  SessionResponse,
   ValidationFieldError,
 } from '../types/parking';
+
+let inMemoryAuthToken: string | null = null;
+
+export function setAuthToken(token: string | null) {
+  inMemoryAuthToken = token;
+}
+
+function buildAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
+    ...extra,
+  };
+  if (inMemoryAuthToken) {
+    headers.Authorization = `Bearer ${inMemoryAuthToken}`;
+  }
+  return headers;
+}
 
 export class ApiValidationError extends Error {
   errors: ValidationFieldError[];
@@ -31,14 +73,20 @@ async function handleJsonResponse<T>(response: Response): Promise<T> {
   return data as T;
 }
 
-async function fetchWithWarmupRetry(url: string, attempts = 15): Promise<Response> {
+async function fetchWithWarmupRetry(
+  url: string,
+  init?: RequestInit,
+  attempts = 15,
+  retryOn500 = true,
+): Promise<Response> {
   let lastResponse: Response | null = null;
+  const retryStatuses = retryOn500 ? [500, 502, 503, 504] : [502, 503, 504];
   for (let i = 0; i < attempts; i++) {
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, init);
       const contentType = res.headers.get('content-type') || '';
       const isWarmupHtml = contentType.includes('text/html');
-      if (![500, 502, 503, 504].includes(res.status) && !isWarmupHtml) {
+      if (!retryStatuses.includes(res.status) && !isWarmupHtml) {
         return res;
       }
       lastResponse = res;
@@ -48,7 +96,7 @@ async function fetchWithWarmupRetry(url: string, attempts = 15): Promise<Respons
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
   if (lastResponse) return lastResponse;
-  return fetch(url);
+  return fetch(url, init);
 }
 
 export async function fetchLots(params?: {
@@ -77,11 +125,17 @@ export async function fetchLotDetail(lotId: number): Promise<LotDetailResponse> 
 }
 
 export async function submitSearch(payload: SearchPayload): Promise<SearchRecord> {
-  const res = await fetch('/api/searches', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  const res = await fetchWithWarmupRetry(
+    '/api/searches',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'include',
+      body: JSON.stringify(payload),
+    },
+    10,
+    false,
+  );
   return handleJsonResponse<SearchRecord>(res);
 }
 
@@ -96,8 +150,467 @@ export async function fetchPipelineStatus(): Promise<PipelineStatus> {
 }
 
 export async function runDataPipeline(reprocessAll = false): Promise<PipelineRunResult> {
-  const res = await fetch(`/api/pipeline/run?reprocess_all=${reprocessAll ? 'true' : 'false'}`, {
-    method: 'POST',
-  });
+  const res = await fetchWithWarmupRetry(
+    `/api/pipeline/run?reprocess_all=${reprocessAll ? 'true' : 'false'}`,
+    { method: 'POST' },
+    10,
+    false,
+  );
   return handleJsonResponse<PipelineRunResult>(res);
 }
+
+export async function discoverParkingLots(params: DiscoverParams): Promise<DiscoverResponse> {
+  const query = new URLSearchParams();
+  if (params.search_id !== undefined) query.set('search_id', String(params.search_id));
+  if (params.destination !== undefined) query.set('destination', params.destination);
+  if (params.destination_lat !== undefined && params.destination_lat !== null) {
+    query.set('destination_lat', String(params.destination_lat));
+  }
+  if (params.destination_lng !== undefined && params.destination_lng !== null) {
+    query.set('destination_lng', String(params.destination_lng));
+  }
+  if (params.arrival_date) query.set('arrival_date', params.arrival_date);
+  if (params.arrival_time) query.set('arrival_time', params.arrival_time);
+  if (params.vehicle_type) query.set('vehicle_type', params.vehicle_type);
+  if (params.max_walking_distance_m !== undefined) {
+    query.set('max_walking_distance_m', String(params.max_walking_distance_m));
+  }
+  if (params.duration_minutes !== undefined) {
+    query.set('duration_minutes', String(params.duration_minutes));
+  }
+  if (params.preference) query.set('preference', params.preference);
+  if (params.availability_filter) query.set('availability_filter', params.availability_filter);
+  if (params.sort_by) query.set('sort_by', params.sort_by);
+
+  const res = await fetchWithWarmupRetry(`/api/discover?${query.toString()}`);
+  return handleJsonResponse<DiscoverResponse>(res);
+}
+
+export async function fetchPrediction(
+  lotId: number,
+  arrivalTime?: string,
+): Promise<PredictResponse> {
+  const query = new URLSearchParams({ lot_id: String(lotId) });
+  if (arrivalTime) query.set('arrival_time', arrivalTime);
+  const res = await fetchWithWarmupRetry(`/api/predict?${query.toString()}`);
+  return handleJsonResponse<PredictResponse>(res);
+}
+
+export async function fetchDashboardMetrics(
+  lotId = 1,
+  arrivalTime?: string,
+): Promise<DashboardMetricsResponse> {
+  const query = new URLSearchParams({ lot_id: String(lotId) });
+  if (arrivalTime) query.set('arrival_time', arrivalTime);
+  const res = await fetchWithWarmupRetry(`/api/dashboard/metrics?${query.toString()}`);
+  return handleJsonResponse<DashboardMetricsResponse>(res);
+}
+
+// --- Phase 3: Auth & Owner Endpoints ---
+
+export async function fetchAuthSession(): Promise<SessionResponse> {
+  const res = await fetchWithWarmupRetry('/api/auth/session', {
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
+  const data = await handleJsonResponse<SessionResponse>(res);
+  setAuthToken(data.authenticated ? data.access_token : null);
+  return data;
+}
+
+export async function fetchCurrentUser(): Promise<AuthUser> {
+  const res = await fetchWithWarmupRetry('/api/auth/me', {
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  }, 5, false);
+  return handleJsonResponse<AuthUser>(res);
+}
+
+export async function registerAccount(payload: {
+  name: string;
+  email: string;
+  password: string;
+  role: 'driver' | 'owner';
+}): Promise<AuthResponse> {
+  const res = await fetchWithWarmupRetry(
+    '/api/auth/register',
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    },
+    5,
+    false,
+  );
+  const data = await handleJsonResponse<AuthResponse>(res);
+  setAuthToken(data.access_token);
+  return data;
+}
+
+export async function loginAccount(payload: {
+  email: string;
+  password: string;
+}): Promise<AuthResponse> {
+  const res = await fetchWithWarmupRetry(
+    '/api/auth/login',
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    },
+    5,
+    false,
+  );
+  const data = await handleJsonResponse<AuthResponse>(res);
+  setAuthToken(data.access_token);
+  return data;
+}
+
+export async function logoutAccount(): Promise<void> {
+  try {
+    await fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    });
+  } finally {
+    setAuthToken(null);
+  }
+}
+
+export async function fetchOwnerDashboard(): Promise<OwnerDashboardResponse> {
+  const res = await fetchWithWarmupRetry(
+    '/api/owner/dashboard',
+    {
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<OwnerDashboardResponse>(res);
+}
+
+export async function createOwnerFacility(payload: OwnerFacilityPayload): Promise<OwnerFacility> {
+  const res = await fetchWithWarmupRetry(
+    '/api/owner/facilities',
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<OwnerFacility>(res);
+}
+
+export async function updateOwnerFacility(
+  lotId: number,
+  payload: OwnerFacilityPayload,
+): Promise<OwnerFacility> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/facilities/${lotId}`,
+    {
+      method: 'PUT',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<OwnerFacility>(res);
+}
+
+export async function toggleOwnerFacilityStatus(
+  lotId: number,
+  isActive: boolean,
+): Promise<OwnerFacility> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/facilities/${lotId}/status`,
+    {
+      method: 'PATCH',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ is_active: isActive }),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<OwnerFacility>(res);
+}
+
+// --- Phase 4: Smart Booking, Holds, Test-Mode Payment, Ledger & QR Endpoints ---
+
+export async function fetchBookingAvailability(params: {
+  lot_id: number;
+  start_time: string;
+  end_time: string;
+  vehicle_type: string;
+  spaces: number;
+  redeem_points?: number;
+}): Promise<BookingAvailabilityResponse> {
+  const query = new URLSearchParams({
+    lot_id: String(params.lot_id),
+    start_time: params.start_time,
+    end_time: params.end_time,
+    vehicle_type: params.vehicle_type,
+    spaces: String(params.spaces),
+  });
+  if (params.redeem_points && params.redeem_points > 0) {
+    query.set('redeem_points', String(params.redeem_points));
+  }
+  const res = await fetchWithWarmupRetry(
+    `/api/bookings/availability?${query.toString()}`,
+    {
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<BookingAvailabilityResponse>(res);
+}
+
+export async function createBookingHold(payload: BookingHoldPayload): Promise<BookingRecord> {
+  const res = await fetchWithWarmupRetry(
+    '/api/bookings/hold',
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<BookingRecord>(res);
+}
+
+export async function payBooking(
+  bookingId: number,
+  payload: BookingPayPayload,
+): Promise<BookingRecord> {
+  const res = await fetchWithWarmupRetry(
+    `/api/bookings/${bookingId}/pay`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<BookingRecord>(res);
+}
+
+export async function cancelBooking(
+  bookingId: number,
+  reason?: string,
+): Promise<BookingRecord> {
+  const res = await fetchWithWarmupRetry(
+    `/api/bookings/${bookingId}/cancel`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ reason: reason ?? null }),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<BookingRecord>(res);
+}
+
+export async function fetchCancellationPolicy(): Promise<CancellationPolicySummary> {
+  const res = await fetchWithWarmupRetry('/api/bookings/policy');
+  return handleJsonResponse<CancellationPolicySummary>(res);
+}
+
+export async function fetchCancellationPreview(
+  bookingId: number,
+): Promise<CancellationPreviewResponse> {
+  const res = await fetchWithWarmupRetry(
+    `/api/bookings/${bookingId}/cancellation-preview`,
+    {
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<CancellationPreviewResponse>(res);
+}
+
+export async function fetchMyBookings(): Promise<DriverBookingsListResponse> {
+  const res = await fetchWithWarmupRetry(
+    '/api/bookings/my',
+    {
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<DriverBookingsListResponse>(res);
+}
+
+export async function fetchBookingDetail(bookingId: number): Promise<BookingRecord> {
+  const res = await fetchWithWarmupRetry(
+    `/api/bookings/${bookingId}`,
+    {
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<BookingRecord>(res);
+}
+
+export async function fetchOwnerBookings(lotId?: number): Promise<OwnerBookingsListResponse> {
+  const query = lotId ? `?lot_id=${lotId}` : '';
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/bookings${query}`,
+    {
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<OwnerBookingsListResponse>(res);
+}
+
+export async function fetchOwnerIncidents(): Promise<OwnerIncidentsResponse> {
+  const res = await fetchWithWarmupRetry(
+    '/api/owner/incidents',
+    {
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<OwnerIncidentsResponse>(res);
+}
+
+export async function cancelOwnerBooking(
+  bookingId: number,
+  reason: string,
+  isFacilityIssue = true,
+): Promise<BookingRecord> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/bookings/${bookingId}/cancel`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ reason, is_facility_issue: isFacilityIssue }),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<BookingRecord>(res);
+}
+
+export async function markOwnerBookingNoShow(bookingId: number): Promise<BookingRecord> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/bookings/${bookingId}/no-show`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<BookingRecord>(res);
+}
+
+export async function fetchOwnerLedger(): Promise<OwnerLedgerResponse> {
+  const res = await fetchWithWarmupRetry(
+    '/api/owner/ledger',
+    {
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<OwnerLedgerResponse>(res);
+}
+
+export async function verifyOwnerQrBooking(payload: {
+  qr_token: string;
+  action: QrActionType;
+}): Promise<OwnerQrVerifyResponse> {
+  const res = await fetchWithWarmupRetry(
+    '/api/owner/bookings/verify-qr',
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<OwnerQrVerifyResponse>(res);
+}
+
+export async function checkoutOwnerBooking(bookingId: number): Promise<BookingRecord> {
+  const res = await fetchWithWarmupRetry(
+    `/api/owner/bookings/${bookingId}/check-out`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<BookingRecord>(res);
+}
+
+// --- Phase 5: Loyalty, Membership Tiers & Retention Endpoints ---
+
+export async function fetchLoyaltyPolicy(): Promise<LoyaltyPolicySummary> {
+  const res = await fetchWithWarmupRetry('/api/loyalty/policy');
+  return handleJsonResponse<LoyaltyPolicySummary>(res);
+}
+
+export async function fetchMyLoyaltyProfile(): Promise<CustomerLoyaltyProfileResponse> {
+  const res = await fetchWithWarmupRetry(
+    '/api/loyalty/me',
+    {
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<CustomerLoyaltyProfileResponse>(res);
+}
+
+export async function fetchOwnerRetention(): Promise<OwnerRetentionResponse> {
+  const res = await fetchWithWarmupRetry(
+    '/api/owner/retention',
+    {
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    },
+    5,
+    false,
+  );
+  return handleJsonResponse<OwnerRetentionResponse>(res);
+}
+
+
+
+

@@ -19,6 +19,9 @@ interface ParkingMapProps {
   onSelectLot: (lotId: number) => void;
   onInspectLot: (lotId: number) => void;
   onRequestLiveGps: () => void;
+  radiusMeters?: number | null;
+  inspectLabel?: string;
+  heightClass?: string;
 }
 
 const GREATER_NOIDA_CENTER: [number, number] = [28.4744, 77.5085];
@@ -68,6 +71,9 @@ export function ParkingMap({
   onSelectLot,
   onInspectLot,
   onRequestLiveGps,
+  radiusMeters = null,
+  inspectLabel = 'View 24h Log',
+  heightClass = 'h-[380px] w-full bg-slate-100 sm:h-[420px]',
 }: ParkingMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -161,7 +167,16 @@ export function ParkingMap({
     userLayer.clearLayers();
     if (!userCoords) return;
 
-    if (userCoords.accuracyMeters && userCoords.accuracyMeters > 0) {
+    if (radiusMeters && radiusMeters > 0) {
+      L.circle([userCoords.lat, userCoords.lng], {
+        radius: radiusMeters,
+        color: '#008C99',
+        weight: 1.5,
+        dashArray: '5, 5',
+        fillColor: '#00D4E5',
+        fillOpacity: 0.06,
+      }).addTo(userLayer);
+    } else if (userCoords.accuracyMeters && userCoords.accuracyMeters > 0) {
       L.circle([userCoords.lat, userCoords.lng], {
         radius: Math.min(userCoords.accuracyMeters, 1500),
         color: '#00D4E5',
@@ -186,12 +201,12 @@ export function ParkingMap({
           ${userCoords.lat.toFixed(5)}, ${userCoords.lng.toFixed(5)}
         </div>
         <div style="color: #008C99; font-size: 11px; font-weight: 600; margin-top: 4px;">
-          ${userCoords.isLiveGps ? 'Live GPS Coordinates' : 'Selected Reference Point'}
+          ${userCoords.isLiveGps ? 'Live GPS Coordinates' : 'Destination / Reference Point'}
         </div>
       </div>`,
     );
     userMarker.addTo(userLayer);
-  }, [userCoords]);
+  }, [userCoords, radiusMeters]);
 
   // Render parking lot markers dynamically
   useEffect(() => {
@@ -242,7 +257,7 @@ export function ParkingMap({
             data-inspect-lot-id="${lot.id}"
             style="margin-top: 8px; background: #101828; color: #fff; border: none; border-radius: 6px; padding: 5px 10px; font-size: 11px; font-weight: 600; cursor: pointer;"
           >
-            View 24h Log
+            ${escapeHtml(inspectLabel)}
           </button>
         </div>
       `;
@@ -266,19 +281,21 @@ export function ParkingMap({
 
     if (!focusedLotId && boundsPoints.length > 0) {
       const targetKey = userCoords
-        ? `${userCoords.isLiveGps ? 'gps' : userCoords.label}:${userCoords.isLiveGps ? 'live' : `${userCoords.lat},${userCoords.lng}`}`
+        ? `${userCoords.isLiveGps ? 'gps' : userCoords.label}:${userCoords.isLiveGps ? 'live' : `${userCoords.lat},${userCoords.lng}`}:${lots.length}`
         : `lots:${lots.length}`;
 
       if (lastCenteredKeyRef.current !== targetKey) {
         lastCenteredKeyRef.current = targetKey;
-        if (userCoords) {
+        if (userCoords && !isFarFromGreaterNoida) {
+          map.fitBounds(boundsPoints, { padding: [36, 36], maxZoom: 15 });
+        } else if (userCoords) {
           map.setView([userCoords.lat, userCoords.lng], 13, { animate: true });
         } else {
           map.fitBounds(boundsPoints, { padding: [32, 32], maxZoom: 14 });
         }
       }
     }
-  }, [lots, userCoords, focusedLotId, isFarFromGreaterNoida]);
+  }, [lots, userCoords, focusedLotId, isFarFromGreaterNoida, inspectLabel]);
 
   // Focus selected lot & draw straight-line bearing guide from user coordinates
   useEffect(() => {
@@ -397,7 +414,7 @@ export function ParkingMap({
       <div
         ref={containerRef}
         aria-label="Greater Noida Parking Lot Map"
-        className="h-[380px] w-full bg-slate-100 sm:h-[420px]"
+        className={heightClass}
       />
     </div>
   );

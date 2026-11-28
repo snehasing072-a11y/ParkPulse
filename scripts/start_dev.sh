@@ -20,4 +20,15 @@ for p in glob.glob('/proc/[0-9]*/cmdline'):
 BACKEND_SUPERVISOR_PID=$!
 trap 'kill $BACKEND_SUPERVISOR_PID 2>/dev/null || true' EXIT INT TERM
 
+# Wait until FastAPI is listening on 127.0.0.1:8001 before starting Vite so
+# proxied /api/* requests never fail with ECONNREFUSED during startup.
+i=0
+while [ "$i" -lt 120 ]; do
+  if .venv/bin/python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/api/health', timeout=1)" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.25
+  i=$((i + 1))
+done
+
 exec ./node_modules/.bin/vite --port=3000 --host=0.0.0.0

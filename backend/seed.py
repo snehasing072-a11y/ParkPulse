@@ -370,7 +370,14 @@ def seed_greater_noida_data(db: Session, force: bool = False) -> dict:
 
     lots = []
     for lot_data in GREATER_NOIDA_LOTS:
-        lot = ParkingLot(**lot_data)
+        enriched_lot = {
+            **lot_data,
+            "bookable_capacity": lot_data.get(
+                "bookable_capacity",
+                max(10, int(round(lot_data["capacity"] * 0.35))),
+            ),
+        }
+        lot = ParkingLot(**enriched_lot)
         db.add(lot)
         lots.append(lot)
     db.commit()

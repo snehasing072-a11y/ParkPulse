@@ -1,0 +1,10 @@
+node_modules
+.venv
+dist
+.git
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
+data/*.pkl
+.DS_Store

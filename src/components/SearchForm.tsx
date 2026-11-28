@@ -18,6 +18,7 @@ import type { UserCoordinates } from './ParkingMap';
 interface SearchFormProps {
   onSearchSaved: (record: SearchRecord) => void;
   onCoordinatesDetected?: (coords: UserCoordinates) => void;
+  onOpenResults?: (record: SearchRecord) => void;
   recentSearches: SearchRecord[];
 }
 
@@ -57,7 +58,12 @@ function getDefaultArrivalValues() {
   };
 }
 
-export function SearchForm({ onSearchSaved, onCoordinatesDetected, recentSearches }: SearchFormProps) {
+export function SearchForm({
+  onSearchSaved,
+  onCoordinatesDetected,
+  onOpenResults,
+  recentSearches,
+}: SearchFormProps) {
   const defaults = getDefaultArrivalValues();
 
   const [destination, setDestination] = useState('');
@@ -215,7 +221,7 @@ export function SearchForm({ onSearchSaved, onCoordinatesDetected, recentSearche
         <div>
           <h2 className="text-lg font-semibold text-[#101828]">Plan Your Arrival</h2>
           <p className="text-sm text-slate-500">
-            Search validated against Greater Noida parking lots and saved in PostgreSQL.
+            Search validated against Greater Noida parking lots and saved in the database.
           </p>
         </div>
         <button
@@ -462,22 +468,30 @@ export function SearchForm({ onSearchSaved, onCoordinatesDetected, recentSearche
 
       {savedSearch && (
         <div className="mt-5 rounded-lg border border-emerald-200 bg-emerald-50/80 p-4 text-sm text-[#101828]">
-          <div className="flex items-start gap-2.5">
-            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#22C55E]" />
-            <div className="space-y-1">
-              <p className="font-semibold">
-                Search #{savedSearch.id} validated and stored in database
-              </p>
-              <p className="text-xs text-slate-700 tabular-nums">
-                {savedSearch.destination} · {new Date(savedSearch.arrival_time).toLocaleString()} ·{' '}
-                {savedSearch.vehicle_type.toUpperCase()} · {savedSearch.duration_minutes} min · Max{' '}
-                {savedSearch.max_walking_distance_m} m · Preference:{' '}
-                {savedSearch.preference.replace('_', ' ')}
-              </p>
-              <p className="text-xs text-slate-600">
-                Browse the 18 seeded Greater Noida parking lots and simulated occupancy baseline below.
-              </p>
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#22C55E]" />
+              <div className="space-y-1">
+                <p className="font-semibold">
+                  Search #{savedSearch.id} validated and stored in database
+                </p>
+                <p className="text-xs text-slate-700 tabular-nums">
+                  {savedSearch.destination} · {new Date(savedSearch.arrival_time).toLocaleString()} ·{' '}
+                  {savedSearch.vehicle_type.toUpperCase()} · {savedSearch.duration_minutes} min · Max{' '}
+                  {savedSearch.max_walking_distance_m} m · Preference:{' '}
+                  {savedSearch.preference.replace('_', ' ')}
+                </p>
+              </div>
             </div>
+            {onOpenResults && (
+              <button
+                type="button"
+                onClick={() => onOpenResults(savedSearch)}
+                className="shrink-0 rounded-md bg-[#101828] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1D2939]"
+              >
+                View Results
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -491,12 +505,23 @@ export function SearchForm({ onSearchSaved, onCoordinatesDetected, recentSearche
                 key={item.id}
                 className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600"
               >
-                <span className="font-medium text-[#101828] truncate max-w-[260px]">
+                <span className="font-medium text-[#101828] truncate max-w-[230px]">
                   {item.destination}
                 </span>
-                <span className="font-mono tabular-nums text-slate-500">
-                  {item.vehicle_type.toUpperCase()} · {item.duration_minutes}m · {item.max_walking_distance_m}m walk
-                </span>
+                <div className="flex items-center gap-2.5">
+                  <span className="font-mono tabular-nums text-slate-500">
+                    {item.vehicle_type.toUpperCase()} · {item.duration_minutes}m · {item.max_walking_distance_m}m walk
+                  </span>
+                  {onOpenResults && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenResults(item)}
+                      className="font-semibold text-[#008C99] hover:text-[#101828]"
+                    >
+                      Discover
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>

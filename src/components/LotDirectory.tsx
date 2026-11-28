@@ -30,6 +30,7 @@ import {
 interface LotDirectoryProps {
   userCoords: UserCoordinates | null;
   onUserCoordsChange: (coords: UserCoordinates | null) => void;
+  onSelectLotDetails?: (lot: ParkingLot) => void;
 }
 
 const REFERENCE_ANCHORS: { label: string; lat: number; lng: number }[] = [
@@ -38,7 +39,11 @@ const REFERENCE_ANCHORS: { label: string; lat: number; lng: number }[] = [
   { label: 'Knowledge Park II', lat: 28.4622, lng: 77.4956 },
 ];
 
-export function LotDirectory({ userCoords, onUserCoordsChange }: LotDirectoryProps) {
+export function LotDirectory({
+  userCoords,
+  onUserCoordsChange,
+  onSelectLotDetails,
+}: LotDirectoryProps) {
   const [lots, setLots] = useState<ParkingLot[]>([]);
   const [vehicleFilter, setVehicleFilter] = useState<string>('all');
   const [lotTypeFilter, setLotTypeFilter] = useState<string>('all');
@@ -522,6 +527,15 @@ export function LotDirectory({ userCoords, onUserCoordsChange }: LotDirectoryPro
                         >
                           24h Log
                         </button>
+                        {onSelectLotDetails && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectLotDetails(lot)}
+                            className="whitespace-nowrap font-semibold text-[#101828] underline hover:text-[#008C99]"
+                          >
+                            Details
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>

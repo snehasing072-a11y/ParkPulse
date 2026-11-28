@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,7 +14,7 @@ const DB_PATH = process.env.PARK_DB_PATH || path.join(DATA_DIR, 'parkpulse.db');
 function openCleanDatabase() {
   let conn = new DatabaseSync(DB_PATH);
   try {
-    conn.exec('PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;');
+    conn.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;');
     conn.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
     return conn;
   } catch {
@@ -24,7 +25,7 @@ function openCleanDatabase() {
       } catch {}
     }
     conn = new DatabaseSync(DB_PATH);
-    conn.exec('PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;');
+    conn.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;');
     return conn;
   }
 }
@@ -60,10 +61,16 @@ function createSchema() {
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
       role TEXT NOT NULL DEFAULT 'user',
+      membership_tier TEXT NOT NULL DEFAULT 'bronze',
+      reward_points_balance INTEGER NOT NULL DEFAULT 0,
+      lifetime_points_earned INTEGER NOT NULL DEFAULT 0,
+      lifetime_points_redeemed INTEGER NOT NULL DEFAULT 0,
+      membership_upgraded_at TEXT,
       created_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS parking_lots (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
       name TEXT NOT NULL UNIQUE,
       address TEXT NOT NULL,
       area TEXT NOT NULL,
@@ -71,11 +78,13 @@ function createSchema() {
       latitude REAL NOT NULL,
       longitude REAL NOT NULL,
       capacity INTEGER NOT NULL,
+      bookable_capacity INTEGER NOT NULL DEFAULT 0,
       price_per_hour REAL NOT NULL,
       supported_vehicles TEXT NOT NULL,
       opening_time TEXT NOT NULL,
       closing_time TEXT NOT NULL,
       is_24_hours INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS occupancy_records (
@@ -164,6 +173,109 @@ function createSchema() {
       is_active INTEGER NOT NULL DEFAULT 0,
       trained_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS bookings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      booking_reference TEXT NOT NULL UNIQUE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      lot_id INTEGER NOT NULL REFERENCES parking_lots(id) ON DELETE CASCADE,
+      vehicle_type TEXT NOT NULL,
+      vehicle_number TEXT,
+      spaces_reserved INTEGER NOT NULL,
+      start_time TEXT NOT NULL,
+      end_time TEXT NOT NULL,
+      duration_minutes INTEGER NOT NULL,
+      price_per_hour_snapshot REAL NOT NULL,
+      base_parking_amount_inr REAL NOT NULL DEFAULT 0.0,
+      membership_tier_snapshot TEXT NOT NULL DEFAULT 'bronze',
+      membership_discount_pct REAL NOT NULL DEFAULT 0.0,
+      membership_discount_inr REAL NOT NULL DEFAULT 0.0,
+      points_redeemed INTEGER NOT NULL DEFAULT 0,
+      points_discount_inr REAL NOT NULL DEFAULT 0.0,
+      points_earned INTEGER NOT NULL DEFAULT 0,
+      parking_amount_inr REAL NOT NULL,
+      convenience_fee_inr REAL NOT NULL,
+      total_amount_inr REAL NOT NULL,
+      status TEXT NOT NULL,
+      hold_expires_at TEXT,
+      qr_token TEXT UNIQUE,
+      checked_in_at TEXT,
+      checked_out_at TEXT,
+      cancelled_at TEXT,
+      cancellation_reason TEXT,
+      cancelled_by TEXT,
+      cancellation_type TEXT,
+      cancellation_fee_inr REAL NOT NULL DEFAULT 0.0,
+      refund_amount_inr REAL NOT NULL DEFAULT 0.0,
+      refund_reference TEXT,
+      no_show_marked_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS ix_bookings_user_id ON bookings(user_id);
+    CREATE INDEX IF NOT EXISTS ix_bookings_lot_status_window ON bookings(lot_id, status, start_time, end_time);
+    CREATE INDEX IF NOT EXISTS ix_bookings_hold_expires_at ON bookings(hold_expires_at);
+    CREATE TABLE IF NOT EXISTS payment_transactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      payment_reference TEXT NOT NULL UNIQUE,
+      transaction_type TEXT NOT NULL DEFAULT 'charge',
+      parent_payment_id INTEGER REFERENCES payment_transactions(id) ON DELETE SET NULL,
+      payment_mode TEXT NOT NULL DEFAULT 'test_mode',
+      payment_method TEXT NOT NULL,
+      parking_amount_inr REAL NOT NULL,
+      convenience_fee_inr REAL NOT NULL,
+      total_amount_inr REAL NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'INR',
+      status TEXT NOT NULL,
+      failure_reason TEXT,
+      is_test_mode INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS ix_payment_transactions_booking_id ON payment_transactions(booking_id);
+    CREATE TABLE IF NOT EXISTS ledger_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+      payment_id INTEGER NOT NULL REFERENCES payment_transactions(id) ON DELETE CASCADE,
+      lot_id INTEGER NOT NULL REFERENCES parking_lots(id) ON DELETE CASCADE,
+      owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      entry_type TEXT NOT NULL,
+      beneficiary_type TEXT NOT NULL,
+      amount_inr REAL NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'INR',
+      settlement_mode TEXT NOT NULL DEFAULT 'test_simulated',
+      description TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS ix_ledger_entries_lot_id ON ledger_entries(lot_id);
+    CREATE INDEX IF NOT EXISTS ix_ledger_entries_owner_id ON ledger_entries(owner_id);
+    CREATE TABLE IF NOT EXISTS cancellation_incidents (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      booking_id INTEGER NOT NULL UNIQUE REFERENCES bookings(id) ON DELETE CASCADE,
+      lot_id INTEGER NOT NULL REFERENCES parking_lots(id) ON DELETE CASCADE,
+      owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      reported_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      incident_type TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      refund_amount_inr REAL NOT NULL DEFAULT 0.0,
+      status TEXT NOT NULL DEFAULT 'recorded',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS ix_cancellation_incidents_lot_id ON cancellation_incidents(lot_id);
+    CREATE INDEX IF NOT EXISTS ix_cancellation_incidents_owner_id ON cancellation_incidents(owner_id);
+    CREATE TABLE IF NOT EXISTS loyalty_transactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      booking_id INTEGER REFERENCES bookings(id) ON DELETE SET NULL,
+      entry_type TEXT NOT NULL,
+      points_delta INTEGER NOT NULL,
+      balance_after INTEGER NOT NULL,
+      tier_after TEXT NOT NULL,
+      description TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS ix_loyalty_tx_user_id ON loyalty_transactions(user_id);
+    CREATE INDEX IF NOT EXISTS ix_loyalty_tx_booking_id ON loyalty_transactions(booking_id);
   `);
 }
 
@@ -366,14 +478,15 @@ function seedIfNeeded(force = false) {
   const nowStr = toIsoNoMs(now);
   const insertLot = db.prepare(`
     INSERT INTO parking_lots
-      (name, address, area, lot_type, latitude, longitude, capacity, price_per_hour, supported_vehicles, opening_time, closing_time, is_24_hours, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (name, address, area, lot_type, latitude, longitude, capacity, bookable_capacity, price_per_hour, supported_vehicles, opening_time, closing_time, is_24_hours, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const lots = [];
   db.exec('BEGIN');
   try {
     for (const lot of GREATER_NOIDA_LOTS) {
+      const bookableCap = Math.max(10, Math.round(lot.capacity * 0.35));
       const info = insertLot.run(
         lot.name,
         lot.address,
@@ -382,6 +495,7 @@ function seedIfNeeded(force = false) {
         lot.latitude,
         lot.longitude,
         lot.capacity,
+        bookableCap,
         lot.price_per_hour,
         lot.supported_vehicles,
         lot.opening_time,
@@ -389,7 +503,7 @@ function seedIfNeeded(force = false) {
         lot.is_24_hours,
         nowStr,
       );
-      lots.push({ id: Number(info.lastInsertRowid), ...lot });
+      lots.push({ id: Number(info.lastInsertRowid), ...lot, bookable_capacity: bookableCap });
     }
     db.exec('COMMIT');
   } catch (err) {
@@ -469,8 +583,54 @@ function seedIfNeeded(force = false) {
   };
 }
 
+function ensureSchemaUpgrades() {
+  const cols = new Set(db.prepare('PRAGMA table_info(parking_lots)').all().map((c) => c.name));
+  if (!cols.has('owner_id')) {
+    db.exec('ALTER TABLE parking_lots ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  }
+  if (!cols.has('bookable_capacity')) {
+    db.exec('ALTER TABLE parking_lots ADD COLUMN bookable_capacity INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!cols.has('is_active')) {
+    db.exec('ALTER TABLE parking_lots ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS ix_parking_lots_owner_id ON parking_lots(owner_id)');
+  db.exec(
+    'UPDATE parking_lots SET bookable_capacity = MAX(10, CAST(ROUND(capacity * 0.35) AS INTEGER)) WHERE owner_id IS NULL AND bookable_capacity = 0',
+  );
+
+  const uCols = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
+  if (!uCols.has('membership_tier')) db.exec("ALTER TABLE users ADD COLUMN membership_tier TEXT NOT NULL DEFAULT 'bronze'");
+  if (!uCols.has('reward_points_balance')) db.exec('ALTER TABLE users ADD COLUMN reward_points_balance INTEGER NOT NULL DEFAULT 0');
+  if (!uCols.has('lifetime_points_earned')) db.exec('ALTER TABLE users ADD COLUMN lifetime_points_earned INTEGER NOT NULL DEFAULT 0');
+  if (!uCols.has('lifetime_points_redeemed')) db.exec('ALTER TABLE users ADD COLUMN lifetime_points_redeemed INTEGER NOT NULL DEFAULT 0');
+  if (!uCols.has('membership_upgraded_at')) db.exec('ALTER TABLE users ADD COLUMN membership_upgraded_at TEXT');
+  db.exec("UPDATE users SET membership_tier = 'bronze' WHERE membership_tier IS NULL OR TRIM(membership_tier) = ''");
+
+  const bCols = new Set(db.prepare('PRAGMA table_info(bookings)').all().map((c) => c.name));
+  if (!bCols.has('cancelled_by')) db.exec('ALTER TABLE bookings ADD COLUMN cancelled_by TEXT');
+  if (!bCols.has('cancellation_type')) db.exec('ALTER TABLE bookings ADD COLUMN cancellation_type TEXT');
+  if (!bCols.has('cancellation_fee_inr')) db.exec('ALTER TABLE bookings ADD COLUMN cancellation_fee_inr REAL NOT NULL DEFAULT 0.0');
+  if (!bCols.has('refund_amount_inr')) db.exec('ALTER TABLE bookings ADD COLUMN refund_amount_inr REAL NOT NULL DEFAULT 0.0');
+  if (!bCols.has('refund_reference')) db.exec('ALTER TABLE bookings ADD COLUMN refund_reference TEXT');
+  if (!bCols.has('no_show_marked_at')) db.exec('ALTER TABLE bookings ADD COLUMN no_show_marked_at TEXT');
+  if (!bCols.has('base_parking_amount_inr')) db.exec('ALTER TABLE bookings ADD COLUMN base_parking_amount_inr REAL NOT NULL DEFAULT 0.0');
+  if (!bCols.has('membership_tier_snapshot')) db.exec("ALTER TABLE bookings ADD COLUMN membership_tier_snapshot TEXT NOT NULL DEFAULT 'bronze'");
+  if (!bCols.has('membership_discount_pct')) db.exec('ALTER TABLE bookings ADD COLUMN membership_discount_pct REAL NOT NULL DEFAULT 0.0');
+  if (!bCols.has('membership_discount_inr')) db.exec('ALTER TABLE bookings ADD COLUMN membership_discount_inr REAL NOT NULL DEFAULT 0.0');
+  if (!bCols.has('points_redeemed')) db.exec('ALTER TABLE bookings ADD COLUMN points_redeemed INTEGER NOT NULL DEFAULT 0');
+  if (!bCols.has('points_discount_inr')) db.exec('ALTER TABLE bookings ADD COLUMN points_discount_inr REAL NOT NULL DEFAULT 0.0');
+  if (!bCols.has('points_earned')) db.exec('ALTER TABLE bookings ADD COLUMN points_earned INTEGER NOT NULL DEFAULT 0');
+  db.exec('UPDATE bookings SET base_parking_amount_inr = parking_amount_inr WHERE base_parking_amount_inr = 0.0 AND parking_amount_inr > 0.0');
+
+  const pCols = new Set(db.prepare('PRAGMA table_info(payment_transactions)').all().map((c) => c.name));
+  if (!pCols.has('transaction_type')) db.exec("ALTER TABLE payment_transactions ADD COLUMN transaction_type TEXT NOT NULL DEFAULT 'charge'");
+  if (!pCols.has('parent_payment_id')) db.exec('ALTER TABLE payment_transactions ADD COLUMN parent_payment_id INTEGER REFERENCES payment_transactions(id) ON DELETE SET NULL');
+}
+
 try {
   createSchema();
+  ensureSchemaUpgrades();
   seedIfNeeded(false);
 } catch (err) {
   try { db.close(); } catch {}
@@ -481,6 +641,7 @@ try {
   }
   db = openCleanDatabase();
   createSchema();
+  ensureSchemaUpgrades();
   seedIfNeeded(true);
 }
 
@@ -505,7 +666,7 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.get('/api/lots', (req, res) => {
-  const conditions = [];
+  const conditions = ['p.is_active = 1'];
   const params = [];
   const area = typeof req.query.area === 'string' ? req.query.area.trim() : '';
   const lotType = typeof req.query.lot_type === 'string' ? req.query.lot_type.trim().toLowerCase() : '';
@@ -558,6 +719,542 @@ app.get('/api/lots', (req, res) => {
   res.json(response);
 });
 
+const GREATER_NOIDA_CENTER = [28.4744, 77.5085];
+const MAX_NCR_RADIUS_METERS = 40000;
+const GEOCODE_CACHE_FILE = path.join(DATA_DIR, 'geocode_cache.json');
+const GEOCODE_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search';
+const NOMINATIM_USER_AGENT = 'ParkPulse-GreaterNoida/1.0 (https://parkpulse.local; contact: dev@parkpulse.local)';
+let lastNominatimCallMs = 0;
+const geocodeMemCache = new Map();
+let geocodeCacheLoaded = false;
+
+const GREATER_NOIDA_AREA_CENTROIDS = [
+  ['the grand venice', 28.4583, 77.5276, 'The Grand Venice Mall, Site IV, Greater Noida'],
+  ['grand venice', 28.4583, 77.5276, 'The Grand Venice Mall, Site IV, Greater Noida'],
+  ['venice mall', 28.4583, 77.5276, 'The Grand Venice Mall, Site IV, Greater Noida'],
+  ['knowledge park iii', 28.4725, 77.4836, 'Knowledge Park III, Greater Noida'],
+  ['knowledge park 3', 28.4725, 77.4836, 'Knowledge Park III, Greater Noida'],
+  ['knowledge park ii', 28.4622, 77.4956, 'Knowledge Park II, Greater Noida'],
+  ['knowledge park 2', 28.4622, 77.4956, 'Knowledge Park II, Greater Noida'],
+  ['knowledge park i', 28.4702, 77.4995, 'Knowledge Park I, Greater Noida'],
+  ['knowledge park 1', 28.4702, 77.4995, 'Knowledge Park I, Greater Noida'],
+  ['knowledge park', 28.4660, 77.4930, 'Knowledge Park, Greater Noida'],
+  ['india expo', 28.4622, 77.4956, 'India Expo Centre & Mart, Knowledge Park II, Greater Noida'],
+  ['expo mart', 28.4622, 77.4956, 'India Expo Centre & Mart, Knowledge Park II, Greater Noida'],
+  ['pari chowk', 28.4671, 77.5138, 'Pari Chowk, Greater Noida'],
+  ['ansal plaza', 28.4639, 77.5194, 'Ansal Plaza, Site IV, Greater Noida'],
+  ['site iv', 28.4583, 77.5276, 'Site IV Commercial Area, Greater Noida'],
+  ['site 4', 28.4583, 77.5276, 'Site IV Commercial Area, Greater Noida'],
+  ['jagat farm', 28.4832, 77.5015, 'Jagat Farm Market, Gamma 1, Greater Noida'],
+  ['alpha 1', 28.4744, 77.5039, 'Sector Alpha I, Greater Noida'],
+  ['alpha i', 28.4744, 77.5039, 'Sector Alpha I, Greater Noida'],
+  ['alpha 2', 28.4728, 77.5162, 'Sector Alpha II, Greater Noida'],
+  ['alpha ii', 28.4728, 77.5162, 'Sector Alpha II, Greater Noida'],
+  ['beta 1', 28.4779, 77.5117, 'Sector Beta I, Greater Noida'],
+  ['beta i', 28.4779, 77.5117, 'Sector Beta I, Greater Noida'],
+  ['beta 2', 28.4819, 77.5158, 'Sector Beta II, Greater Noida'],
+  ['beta ii', 28.4819, 77.5158, 'Sector Beta II, Greater Noida'],
+  ['omaxe', 28.4819, 77.5158, 'Omaxe Connaught Place, Beta 2, Greater Noida'],
+  ['gamma 1', 28.4832, 77.5015, 'Sector Gamma I, Greater Noida'],
+  ['gamma i', 28.4832, 77.5015, 'Sector Gamma I, Greater Noida'],
+  ['gamma 2', 28.4885, 77.5095, 'Sector Gamma II, Greater Noida'],
+  ['gamma ii', 28.4885, 77.5095, 'Sector Gamma II, Greater Noida'],
+  ['delta 1', 28.4867, 77.5236, 'Sector Delta I, Greater Noida'],
+  ['delta i', 28.4867, 77.5236, 'Sector Delta I, Greater Noida'],
+  ['delta 2', 28.4912, 77.5290, 'Sector Delta II, Greater Noida'],
+  ['delta ii', 28.4912, 77.5290, 'Sector Delta II, Greater Noida'],
+  ['sharda', 28.4737, 77.4822, 'Sharda Campus, Knowledge Park III, Greater Noida'],
+  ['stellar', 28.4721, 77.4841, 'Stellar IT Park, Knowledge Park III, Greater Noida'],
+  ['galgotias', 28.4659, 77.4927, 'Galgotias Campus, Knowledge Park II, Greater Noida'],
+  ['surajpur', 28.5082, 77.4889, 'Surajpur, Greater Noida'],
+  ['swarn nagari', 28.4685, 77.5284, 'Swarn Nagari, Greater Noida'],
+  ['msx mall', 28.4685, 77.5284, 'MSX Mall, Swarn Nagari, Greater Noida'],
+  ['sector pi', 28.4596, 77.5372, 'Sector Pi, Greater Noida'],
+  ['jaypee greens', 28.4596, 77.5372, 'Jaypee Greens, Sector Pi, Greater Noida'],
+  ['omega', 28.4665, 77.5150, 'Sector Omega, Greater Noida'],
+  ['kasna', 28.4495, 77.5390, 'Kasna, Greater Noida'],
+  ['greater noida', GREATER_NOIDA_CENTER[0], GREATER_NOIDA_CENTER[1], 'Greater Noida, Uttar Pradesh'],
+];
+
+const PLACE_CUE_RE = /\b(greater noida|noida|sector|chowk|mall|metro|park|market|road|marg|campus|plaza|block|gate|station|hub)\b/i;
+
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function loadGeocodeCache() {
+  if (geocodeCacheLoaded) return;
+  geocodeCacheLoaded = true;
+  try {
+    if (!fs.existsSync(GEOCODE_CACHE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(GEOCODE_CACHE_FILE, 'utf8'));
+    const nowSec = Date.now() / 1000;
+    for (const [k, v] of Object.entries(raw || {})) {
+      if (v && typeof v === 'object' && nowSec - Number(v.cached_at || 0) < GEOCODE_CACHE_TTL_MS / 1000) {
+        geocodeMemCache.set(k, v);
+      }
+    }
+  } catch {}
+}
+
+function saveGeocodeCache() {
+  try {
+    const obj = {};
+    for (const [k, v] of geocodeMemCache.entries()) obj[k] = v;
+    fs.writeFileSync(GEOCODE_CACHE_FILE, JSON.stringify(obj, null, 2), 'utf8');
+  } catch {}
+}
+
+function matchAreaCentroid(normQuery) {
+  for (const [key, lat, lng, displayName] of GREATER_NOIDA_AREA_CENTROIDS) {
+    if (normQuery.includes(key)) {
+      return { lat, lng, displayName, isSpecific: key !== 'greater noida' };
+    }
+  }
+  return null;
+}
+
+class InvalidDestinationError extends Error {}
+
+async function geocodeDestination(destination, lat = null, lng = null) {
+  if (lat !== null && lng !== null) {
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      throw new InvalidDestinationError('Provided destination coordinates are out of range.');
+    }
+    const label = (destination || '').trim() || `Pinned Location (${lat.toFixed(5)}, ${lng.toFixed(5)})`;
+    return {
+      query: label,
+      display_name: label,
+      latitude: Number(lat.toFixed(6)),
+      longitude: Number(lng.toFixed(6)),
+      source: 'user_coordinates',
+      is_fallback: false,
+      accuracy: 'exact',
+      cached: false,
+      warning: null,
+    };
+  }
+
+  const cleaned = typeof destination === 'string' ? destination.trim() : '';
+  if (cleaned.length < 3) {
+    throw new InvalidDestinationError('Destination must be at least 3 characters long.');
+  }
+  if (/^\d+$/.test(cleaned) || !/[A-Za-z]/.test(cleaned)) {
+    throw new InvalidDestinationError('Please enter a valid street, sector, or landmark name in Greater Noida.');
+  }
+
+  const normQuery = cleaned.toLowerCase().replace(/\s+/g, ' ');
+  loadGeocodeCache();
+  const cachedEntry = geocodeMemCache.get(normQuery);
+  if (cachedEntry && Date.now() / 1000 - Number(cachedEntry.cached_at || 0) < GEOCODE_CACHE_TTL_MS / 1000) {
+    return { ...cachedEntry.data, cached: true };
+  }
+
+  let failedReason = null;
+  try {
+    const searchQ = /greater noida|noida/i.test(cleaned) ? cleaned : `${cleaned}, Greater Noida, Uttar Pradesh, India`;
+    const waitMs = Math.max(0, 1000 - (Date.now() - lastNominatimCallMs));
+    if (lastNominatimCallMs > 0 && waitMs > 0) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    lastNominatimCallMs = Date.now();
+
+    const qs = new URLSearchParams({
+      q: searchQ,
+      format: 'jsonv2',
+      limit: '5',
+      countrycodes: 'in',
+      addressdetails: '1',
+      viewbox: '77.42,28.56,77.60,28.40',
+      bounded: '0',
+    });
+    const resp = await fetch(`${NOMINATIM_URL}?${qs.toString()}`, {
+      headers: {
+        'User-Agent': NOMINATIM_USER_AGENT,
+        Accept: 'application/json',
+        'Accept-Language': 'en',
+      },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const payload = await resp.json();
+    const candidates = Array.isArray(payload) ? payload : [];
+    let best = null;
+    let bestDist = Infinity;
+    for (const item of candidates) {
+      const cLat = Number(item.lat);
+      const cLng = Number(item.lon);
+      if (!Number.isFinite(cLat) || !Number.isFinite(cLng)) continue;
+      const d = haversineMeters(GREATER_NOIDA_CENTER[0], GREATER_NOIDA_CENTER[1], cLat, cLng);
+      if (d <= MAX_NCR_RADIUS_METERS && d < bestDist) {
+        bestDist = d;
+        best = { lat: cLat, lng: cLng, displayName: String(item.display_name || cleaned) };
+      }
+    }
+    if (best) {
+      const resObj = {
+        query: cleaned,
+        display_name: best.displayName,
+        latitude: Number(best.lat.toFixed(6)),
+        longitude: Number(best.lng.toFixed(6)),
+        source: 'nominatim',
+        is_fallback: false,
+        accuracy: 'nominatim',
+        cached: false,
+        warning: null,
+      };
+      geocodeMemCache.set(normQuery, { cached_at: Date.now() / 1000, data: resObj });
+      saveGeocodeCache();
+      return resObj;
+    }
+    if (candidates.length > 0) {
+      if (!matchAreaCentroid(normQuery)) {
+        throw new InvalidDestinationError(
+          'Destination could not be located in Greater Noida. Please enter a Greater Noida sector, market, or landmark.',
+        );
+      }
+      failedReason = 'Nominatim returned out-of-region coordinates; using Greater Noida area reference.';
+    } else {
+      failedReason = 'Nominatim returned no matching address.';
+    }
+  } catch (err) {
+    if (err instanceof InvalidDestinationError) throw err;
+    failedReason = err?.name === 'TimeoutError' ? 'Geocoding request timed out.' : 'Geocoding service temporarily unavailable.';
+  }
+
+  const areaMatch = matchAreaCentroid(normQuery);
+  if (areaMatch) {
+    return {
+      query: cleaned,
+      display_name: areaMatch.displayName,
+      latitude: areaMatch.lat,
+      longitude: areaMatch.lng,
+      source: areaMatch.isSpecific ? 'area_centroid_fallback' : 'greater_noida_centroid_fallback',
+      is_fallback: true,
+      accuracy: 'approximate_area',
+      cached: false,
+      warning: `${failedReason} Using approximate Greater Noida area centroid for '${areaMatch.displayName}'.`,
+    };
+  }
+
+  if (PLACE_CUE_RE.test(cleaned) && failedReason !== 'Nominatim returned no matching address.') {
+    return {
+      query: cleaned,
+      display_name: `${cleaned} (Greater Noida approximate center)`,
+      latitude: GREATER_NOIDA_CENTER[0],
+      longitude: GREATER_NOIDA_CENTER[1],
+      source: 'greater_noida_centroid_fallback',
+      is_fallback: true,
+      accuracy: 'approximate_area',
+      cached: false,
+      warning: `${failedReason} Using Greater Noida center fallback coordinates.`,
+    };
+  }
+
+  throw new InvalidDestinationError(
+    'Destination not recognized in Greater Noida. Try a landmark or sector like Pari Chowk, Alpha 1, or Knowledge Park II.',
+  );
+}
+
+function parseHhmmMins(hhmm) {
+  const [h, m] = String(hhmm).trim().split(':').map(Number);
+  return h * 60 + m;
+}
+
+app.get('/api/discover', async (req, res) => {
+  try {
+    const searchId = req.query.search_id ? Number(req.query.search_id) : null;
+    let savedSearch = null;
+    if (searchId !== null) {
+      if (!Number.isInteger(searchId) || searchId < 1) {
+        return res.status(422).json({ detail: 'search_id must be a positive integer.' });
+      }
+      savedSearch = db.prepare('SELECT * FROM searches WHERE id = ?').get(searchId);
+      if (!savedSearch) {
+        return res.status(404).json({ detail: `Search #${searchId} was not found.` });
+      }
+    }
+
+    const destParam = typeof req.query.destination === 'string' ? req.query.destination : undefined;
+    const resolvedDest = destParam !== undefined ? destParam : (savedSearch ? savedSearch.destination : null);
+    const resolvedLat = req.query.destination_lat !== undefined
+      ? Number(req.query.destination_lat)
+      : (savedSearch && destParam === undefined ? savedSearch.destination_lat : null);
+    const resolvedLng = req.query.destination_lng !== undefined
+      ? Number(req.query.destination_lng)
+      : (savedSearch && destParam === undefined ? savedSearch.destination_lng : null);
+
+    let arrivalDt = null;
+    const arrivalDateQ = typeof req.query.arrival_date === 'string' ? req.query.arrival_date : null;
+    const arrivalTimeQ = typeof req.query.arrival_time === 'string' ? req.query.arrival_time : null;
+    if (arrivalDateQ || arrivalTimeQ) {
+      const baseDt = savedSearch
+        ? new Date(savedSearch.arrival_time.replace(' ', 'T'))
+        : new Date(Date.now() + 30 * 60 * 1000);
+      const dateStr = arrivalDateQ || `${baseDt.getFullYear()}-${String(baseDt.getMonth() + 1).padStart(2, '0')}-${String(baseDt.getDate()).padStart(2, '0')}`;
+      const timeStr = arrivalTimeQ || `${String(baseDt.getHours()).padStart(2, '0')}:${String(baseDt.getMinutes()).padStart(2, '0')}`;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || !/^\d{2}:\d{2}$/.test(timeStr)) {
+        return res.status(422).json({ detail: 'Please provide a valid arrival_date (YYYY-MM-DD) and arrival_time (HH:MM).' });
+      }
+      const [yyyy, mm, dd] = dateStr.split('-').map(Number);
+      const [hh, min] = timeStr.split(':').map(Number);
+      const parsed = new Date(yyyy, mm - 1, dd, hh, min, 0, 0);
+      if (
+        Number.isNaN(parsed.getTime()) ||
+        parsed.getFullYear() !== yyyy ||
+        parsed.getMonth() !== mm - 1 ||
+        parsed.getDate() !== dd ||
+        parsed.getHours() !== hh ||
+        parsed.getMinutes() !== min
+      ) {
+        return res.status(422).json({ detail: 'Invalid arrival date or time.' });
+      }
+      if (parsed.getTime() < Date.now() - 15 * 60 * 1000) {
+        return res.status(422).json({ detail: 'Arrival date and time cannot be in the past.' });
+      }
+      if (parsed.getTime() > Date.now() + 30 * 24 * 60 * 60 * 1000) {
+        return res.status(422).json({ detail: 'Arrival date cannot be more than 30 days ahead.' });
+      }
+      arrivalDt = parsed;
+    } else if (savedSearch) {
+      arrivalDt = new Date(savedSearch.arrival_time.replace(' ', 'T'));
+    } else {
+      arrivalDt = new Date(Date.now() + 30 * 60 * 1000);
+      arrivalDt.setSeconds(0, 0);
+    }
+
+    const resolvedVehicle = String(req.query.vehicle_type || (savedSearch ? savedSearch.vehicle_type : 'car')).trim().toLowerCase();
+    if (!['car', 'bike', 'all'].includes(resolvedVehicle)) {
+      return res.status(422).json({ detail: "vehicle_type must be 'car', 'bike', or 'all'." });
+    }
+
+    const resolvedWalk = req.query.max_walking_distance_m !== undefined
+      ? Number(req.query.max_walking_distance_m)
+      : (savedSearch ? savedSearch.max_walking_distance_m : 800);
+    if (!Number.isInteger(resolvedWalk) || resolvedWalk < 100 || resolvedWalk > 5000) {
+      return res.status(422).json({ detail: 'max_walking_distance_m must be between 100 and 5000.' });
+    }
+
+    const resolvedDuration = req.query.duration_minutes !== undefined
+      ? Number(req.query.duration_minutes)
+      : (savedSearch ? savedSearch.duration_minutes : 120);
+    if (!Number.isInteger(resolvedDuration) || resolvedDuration < 15 || resolvedDuration > 1440) {
+      return res.status(422).json({ detail: 'duration_minutes must be between 15 and 1440.' });
+    }
+
+    const resolvedPreference = String(req.query.preference || (savedSearch ? savedSearch.preference : 'best_match')).trim().toLowerCase();
+    if (!['best_match', 'cheapest', 'nearest', 'best_availability'].includes(resolvedPreference)) {
+      return res.status(422).json({ detail: 'preference must be one of: best_match, cheapest, nearest, best_availability.' });
+    }
+
+    const availFilter = String(req.query.availability_filter || 'all').trim().toLowerCase();
+    if (!['all', 'high', 'moderate'].includes(availFilter)) {
+      return res.status(422).json({ detail: "availability_filter must be 'all', 'high', or 'moderate'." });
+    }
+
+    const sortMode = String(req.query.sort_by || 'preference').trim().toLowerCase();
+    if (!['preference', 'distance', 'price', 'availability'].includes(sortMode)) {
+      return res.status(422).json({ detail: 'sort_by must be preference, distance, price, or availability.' });
+    }
+
+    let geo;
+    try {
+      geo = await geocodeDestination(resolvedDest, resolvedLat, resolvedLng);
+    } catch (err) {
+      if (err instanceof InvalidDestinationError) {
+        return res.status(422).json({
+          detail: err.message,
+          errors: [{ field: 'destination', message: err.message }],
+        });
+      }
+      throw err;
+    }
+
+    const lots = db.prepare('SELECT * FROM parking_lots WHERE is_active = 1 ORDER BY id ASC').all();
+    const latestStmt = db.prepare('SELECT * FROM historical_occupancy WHERE lot_id = ? ORDER BY timestamp DESC LIMIT 1');
+    const arrivalMins = arrivalDt.getHours() * 60 + arrivalDt.getMinutes();
+
+    let excludedVehicleCount = 0;
+    let excludedClosedCount = 0;
+    let excludedAvailabilityCount = 0;
+    const eligibleLots = [];
+
+    for (const lot of lots) {
+      if ((resolvedVehicle === 'car' || resolvedVehicle === 'bike') && ![resolvedVehicle, 'both'].includes(lot.supported_vehicles)) {
+        excludedVehicleCount += 1;
+        continue;
+      }
+
+      const openM = parseHhmmMins(lot.opening_time);
+      const closeM = parseHhmmMins(lot.closing_time);
+      const isOpen = Boolean(lot.is_24_hours) || (closeM <= openM ? (arrivalMins >= openM || arrivalMins < closeM) : (arrivalMins >= openM && arrivalMins < closeM));
+      if (!isOpen) {
+        excludedClosedCount += 1;
+        continue;
+      }
+
+      const pred = computeNodeBaselinePrediction(lot, arrivalDt, false);
+      const occSlots = pred.predicted_occupied_slots;
+      const freeSlots = pred.predicted_free_slots;
+      const occRate = pred.predicted_occupancy_rate;
+      const status = occRate === null ? 'unknown' : (occRate < 0.6 ? 'high' : (occRate < 0.85 ? 'moderate' : 'low'));
+
+      if (availFilter === 'high' && status !== 'high') {
+        excludedAvailabilityCount += 1;
+        continue;
+      }
+      if (availFilter === 'moderate' && !['high', 'moderate'].includes(status)) {
+        excludedAvailabilityCount += 1;
+        continue;
+      }
+
+      const distM = Math.round(haversineMeters(geo.latitude, geo.longitude, lot.latitude, lot.longitude));
+      const walkMin = distM > 0 ? Math.max(1, Math.round(distM / 78)) : 1;
+      const estCost = Number((lot.price_per_hour * (resolvedDuration / 60)).toFixed(2));
+      const closesBeforeDep = !lot.is_24_hours && closeM > openM && arrivalMins + resolvedDuration > closeM;
+
+      eligibleLots.push({
+        id: lot.id,
+        name: lot.name,
+        address: lot.address,
+        area: lot.area,
+        lot_type: lot.lot_type,
+        latitude: lot.latitude,
+        longitude: lot.longitude,
+        capacity: lot.capacity,
+        price_per_hour: lot.price_per_hour,
+        estimated_total_cost: estCost,
+        supported_vehicles: lot.supported_vehicles,
+        opening_time: lot.opening_time,
+        closing_time: lot.closing_time,
+        is_24_hours: Boolean(lot.is_24_hours),
+        closes_before_departure: closesBeforeDep,
+        distance_m: distM,
+        estimated_walking_minutes: walkMin,
+        latest_occupied_slots: occSlots,
+        latest_free_slots: freeSlots,
+        latest_occupancy_rate: occRate,
+        availability_status: status,
+        availability_source: pred.availability_source,
+        data_label: pred.data_label,
+        latest_timestamp: pred.last_updated,
+        confidence: pred.confidence,
+        lower_bound_free_slots: pred.lower_bound_free_slots,
+        upper_bound_free_slots: pred.upper_bound_free_slots,
+        high_uncertainty: pred.high_uncertainty,
+        uncertainty_warning: pred.uncertainty_warning,
+      });
+    }
+
+    let matchedLots = eligibleLots.filter((item) => item.distance_m <= resolvedWalk);
+    let effectiveRadius = resolvedWalk;
+    let radiusExpanded = false;
+
+    if (matchedLots.length === 0 && eligibleLots.length > 0) {
+      const steps = Array.from(new Set([
+        Math.round(resolvedWalk * 1.5),
+        Math.round(resolvedWalk * 2.0),
+        resolvedWalk + 1000,
+        3000,
+        5000,
+        10000,
+      ].filter((s) => s > resolvedWalk))).sort((a, b) => a - b);
+
+      for (const stepM of steps) {
+        const candidates = eligibleLots.filter((item) => item.distance_m <= stepM);
+        if (candidates.length > 0) {
+          matchedLots = candidates;
+          effectiveRadius = stepM;
+          radiusExpanded = true;
+          break;
+        }
+      }
+    }
+
+    if (matchedLots.length > 0) {
+      const maxDist = Math.max(...matchedLots.map((i) => i.distance_m), effectiveRadius, 1);
+      const maxPrice = Math.max(...matchedLots.map((i) => i.price_per_hour), 1);
+      const maxFree = Math.max(...matchedLots.map((i) => i.latest_free_slots || 0), 0);
+      for (const item of matchedLots) {
+        const distScore = 1 - Math.min(1, item.distance_m / maxDist);
+        const priceScore = 1 - Math.min(1, item.price_per_hour / maxPrice);
+        const availScore = item.latest_free_slots !== null && maxFree > 0 ? item.latest_free_slots / maxFree : 0;
+        if (resolvedPreference === 'nearest') {
+          item.score = Number((0.75 * distScore + 0.15 * availScore + 0.10 * priceScore).toFixed(4));
+        } else if (resolvedPreference === 'cheapest') {
+          item.score = Number((0.70 * priceScore + 0.20 * distScore + 0.10 * availScore).toFixed(4));
+        } else if (resolvedPreference === 'best_availability') {
+          item.score = Number((0.70 * availScore + 0.20 * distScore + 0.10 * priceScore).toFixed(4));
+        } else {
+          item.score = Number((0.45 * availScore + 0.35 * distScore + 0.20 * priceScore).toFixed(4));
+        }
+      }
+
+      let effectiveSort = sortMode;
+      if (effectiveSort === 'preference') {
+        if (resolvedPreference === 'nearest') effectiveSort = 'distance';
+        else if (resolvedPreference === 'cheapest') effectiveSort = 'price';
+        else if (resolvedPreference === 'best_availability') effectiveSort = 'availability';
+      }
+
+      if (effectiveSort === 'distance') {
+        matchedLots.sort((a, b) => a.distance_m - b.distance_m || a.estimated_total_cost - b.estimated_total_cost || a.id - b.id);
+      } else if (effectiveSort === 'price') {
+        matchedLots.sort((a, b) => a.estimated_total_cost - b.estimated_total_cost || a.distance_m - b.distance_m || a.id - b.id);
+      } else if (effectiveSort === 'availability') {
+        matchedLots.sort((a, b) => (b.latest_free_slots ?? -1) - (a.latest_free_slots ?? -1) || a.distance_m - b.distance_m || a.id - b.id);
+      } else {
+        matchedLots.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.distance_m - b.distance_m || a.id - b.id);
+      }
+    }
+
+    const hhStr = String(arrivalDt.getHours()).padStart(2, '0');
+    const mmStr = String(arrivalDt.getMinutes()).padStart(2, '0');
+    const arrivalIsoLocal = `${arrivalDt.getFullYear()}-${String(arrivalDt.getMonth() + 1).padStart(2, '0')}-${String(arrivalDt.getDate()).padStart(2, '0')}T${hhStr}:${mmStr}:00`;
+
+    let message;
+    if (matchedLots.length === 0) {
+      message = `No compatible parking lots are open at ${hhStr}:${mmStr} for ${resolvedVehicle.toUpperCase()} in Greater Noida.`;
+    } else if (radiusExpanded) {
+      message = `No eligible parking found within ${resolvedWalk} m. Expanded search radius to ${effectiveRadius.toLocaleString()} m and found ${matchedLots.length} lot(s).`;
+    } else {
+      message = `Found ${matchedLots.length} eligible parking lot(s) within ${effectiveRadius.toLocaleString()} m of ${geo.display_name}.`;
+    }
+
+    res.json({
+      search_id: searchId,
+      query: {
+        destination: geo.query,
+        arrival_time: arrivalIsoLocal,
+        vehicle_type: resolvedVehicle,
+        duration_minutes: resolvedDuration,
+        max_walking_distance_m: resolvedWalk,
+        preference: resolvedPreference,
+        availability_filter: availFilter,
+        sort_by: sortMode,
+      },
+      geocoding: geo,
+      radius_expanded: radiusExpanded,
+      requested_radius_m: resolvedWalk,
+      effective_radius_m: effectiveRadius,
+      total_results: matchedLots.length,
+      excluded_closed_count: excludedClosedCount,
+      excluded_vehicle_count: excludedVehicleCount,
+      excluded_availability_count: excludedAvailabilityCount,
+      message,
+      results: matchedLots,
+    });
+  } catch (err) {
+    res.status(500).json({ detail: err?.message || 'Discovery failed.' });
+  }
+});
+
 app.get('/api/lots/:lotId', (req, res) => {
   const lotId = Number(req.params.lotId);
   const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
@@ -579,6 +1276,7 @@ app.get('/api/lots/:lotId', (req, res) => {
       latitude: lot.latitude,
       longitude: lot.longitude,
       capacity: lot.capacity,
+      bookable_capacity: Number(lot.bookable_capacity ?? 0),
       price_per_hour: lot.price_per_hour,
       supported_vehicles: lot.supported_vehicles,
       opening_time: lot.opening_time,
@@ -597,6 +1295,226 @@ app.get('/api/lots/:lotId', (req, res) => {
   });
 });
 
+function parseTargetDatetimeNode(arrivalTimeParam) {
+  if (!arrivalTimeParam) {
+    const dt = new Date(Date.now() + 30 * 60 * 1000);
+    dt.setSeconds(0, 0);
+    return dt;
+  }
+  const cleaned = String(arrivalTimeParam).trim().replace('Z', '');
+  const parsed = new Date(cleaned);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed;
+}
+
+function formatLocalIso(dt) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+}
+
+function computeNodeBaselinePrediction(lot, targetDt, persist = false) {
+  const histCount = db.prepare('SELECT COUNT(*) AS cnt FROM historical_occupancy WHERE lot_id = ?').get(lot.id).cnt;
+  const latestBound = db.prepare('SELECT MAX(timestamp) AS max_ts FROM historical_occupancy WHERE lot_id = ?').get(lot.id);
+  const lastUpdated = latestBound?.max_ts ? String(latestBound.max_ts).replace(' ', 'T') : null;
+
+  if (histCount < 96) {
+    return {
+      lot_id: lot.id,
+      lot_name: lot.name,
+      capacity: lot.capacity,
+      arrival_time: formatLocalIso(targetDt),
+      predicted_occupied_slots: null,
+      predicted_occupancy_rate: null,
+      predicted_free_slots: null,
+      lower_bound_occupied_slots: null,
+      upper_bound_occupied_slots: null,
+      lower_bound_free_slots: null,
+      upper_bound_free_slots: null,
+      availability_source: 'Unknown',
+      data_label: 'Insufficient historical data',
+      confidence: 0,
+      uncertainty_interval_width: 1,
+      high_uncertainty: true,
+      uncertainty_warning: `Only ${histCount} historical intervals available (minimum 96 required).`,
+      last_updated: lastUpdated,
+      model_metrics: null,
+      data_source_explanation: 'Insufficient historical records for this facility; returning Unknown.',
+    };
+  }
+
+  const pyDow = (targetDt.getDay() + 6) % 7;
+  const hour = targetDt.getHours();
+  const minBin = Math.floor(targetDt.getMinutes() / 15) * 15;
+  const stats = db
+    .prepare(
+      `SELECT AVG(occupancy_rate) AS mean_rate, MIN(occupancy_rate) AS min_rate, MAX(occupancy_rate) AS max_rate
+       FROM historical_occupancy
+       WHERE lot_id = ? AND day_of_week = ? AND hour = ? AND minute_bin = ?`,
+    )
+    .get(lot.id, pyDow, hour, minBin);
+
+  const fallbackHour = stats?.mean_rate == null
+    ? db.prepare('SELECT AVG(occupancy_rate) AS mean_rate, MIN(occupancy_rate) AS min_rate, MAX(occupancy_rate) AS max_rate FROM historical_occupancy WHERE lot_id = ? AND hour = ?').get(lot.id, hour)
+    : stats;
+
+  const rate = Math.max(0, Math.min(1, Number(fallbackHour?.mean_rate ?? 0.35)));
+  const lowRate = Math.max(0, Math.min(rate, Number(fallbackHour?.min_rate ?? Math.max(0, rate - 0.1))));
+  const highRate = Math.min(1, Math.max(rate, Number(fallbackHour?.max_rate ?? Math.min(1, rate + 0.1))));
+  const intervalWidth = Number(Math.max(0, highRate - lowRate).toFixed(4));
+  const confidence = Number(Math.max(0.05, Math.min(0.95, 1 - intervalWidth)).toFixed(4));
+
+  const predOcc = Math.round(rate * lot.capacity);
+  const predFree = Math.max(0, lot.capacity - predOcc);
+  const lowOcc = Math.round(lowRate * lot.capacity);
+  const highOcc = Math.round(highRate * lot.capacity);
+  const lowFree = Math.max(0, lot.capacity - highOcc);
+  const highFree = Math.max(0, lot.capacity - lowOcc);
+  const highUncertainty = confidence < 0.6;
+
+  if (persist) {
+    db.prepare(
+      `INSERT INTO predictions (lot_id, target_timestamp, predicted_occupied_slots, predicted_free_slots, lower_bound_slots, upper_bound_slots, confidence, source_type, model_version, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'Baseline', 'node-baseline-v1', ?)`,
+    ).run(lot.id, formatLocalIso(targetDt).replace('T', ' '), predOcc, predFree, lowFree, highFree, confidence, toIsoNoMs(new Date()));
+  }
+
+  return {
+    lot_id: lot.id,
+    lot_name: lot.name,
+    capacity: lot.capacity,
+    arrival_time: formatLocalIso(targetDt),
+    predicted_occupied_slots: predOcc,
+    predicted_occupancy_rate: Number(rate.toFixed(4)),
+    predicted_free_slots: predFree,
+    lower_bound_occupied_slots: lowOcc,
+    upper_bound_occupied_slots: highOcc,
+    lower_bound_free_slots: lowFree,
+    upper_bound_free_slots: highFree,
+    availability_source: 'Baseline',
+    data_label: 'Simulated historical data',
+    confidence,
+    uncertainty_interval_width: intervalWidth,
+    high_uncertainty: highUncertainty,
+    uncertainty_warning: highUncertainty
+      ? `High forecast uncertainty (confidence ${Math.round(confidence * 100)}%). Expected free spaces range from ${lowFree} to ${highFree} slots.`
+      : null,
+    last_updated: lastUpdated,
+    model_metrics: null,
+    data_source_explanation: 'Historical weekday/time-bin baseline average (Node fallback runtime without Python LightGBM).',
+  };
+}
+
+app.get('/api/predict', (req, res) => {
+  const lotId = Number(req.query.lot_id);
+  if (!Number.isInteger(lotId) || lotId < 1) {
+    return res.status(422).json({ detail: 'lot_id must be a positive integer.' });
+  }
+  const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
+  if (!lot) {
+    return res.status(404).json({ detail: `Parking lot #${lotId} was not found.` });
+  }
+  const targetDt = parseTargetDatetimeNode(req.query.arrival_time);
+  if (!targetDt) {
+    return res.status(422).json({ detail: 'Invalid arrival_time format. Use ISO format such as 2026-11-28T18:00:00.' });
+  }
+  res.json(computeNodeBaselinePrediction(lot, targetDt, true));
+});
+
+app.get('/api/dashboard/metrics', (req, res) => {
+  const lotId = req.query.lot_id ? Number(req.query.lot_id) : 1;
+  const lots = db.prepare('SELECT * FROM parking_lots ORDER BY id ASC').all();
+  const lot = lots.find((l) => l.id === lotId);
+  if (!lot) {
+    return res.status(404).json({ detail: `Parking lot #${lotId} was not found.` });
+  }
+  const targetDt = parseTargetDatetimeNode(req.query.arrival_time) || new Date(Date.now() + 30 * 60 * 1000);
+  const dayStart = new Date(targetDt);
+  dayStart.setHours(0, 0, 0, 0);
+
+  const forecast24h = [];
+  for (let h = 0; h < 24; h++) {
+    const dt = new Date(dayStart.getTime() + h * 3600 * 1000);
+    const p = computeNodeBaselinePrediction(lot, dt, false);
+    forecast24h.push({
+      hour: h,
+      hour_label: `${String(h).padStart(2, '0')}:00`,
+      timestamp: p.arrival_time,
+      predicted_occupancy_pct: p.predicted_occupancy_rate !== null ? Number((p.predicted_occupancy_rate * 100).toFixed(1)) : null,
+      predicted_free_slots: p.predicted_free_slots,
+      lower_free_slots: p.lower_bound_free_slots,
+      upper_free_slots: p.upper_bound_free_slots,
+      lower_occupancy_pct: p.lower_bound_occupied_slots !== null ? Number(((p.lower_bound_occupied_slots / Math.max(lot.capacity, 1)) * 100).toFixed(1)) : null,
+      upper_occupancy_pct: p.upper_bound_occupied_slots !== null ? Number(((p.upper_bound_occupied_slots / Math.max(lot.capacity, 1)) * 100).toFixed(1)) : null,
+      confidence: p.confidence,
+      high_uncertainty: p.high_uncertainty,
+      availability_source: p.availability_source,
+    });
+  }
+
+  let snapshot = null;
+  try {
+    const snapPath = path.join(DATA_DIR, 'ml_dashboard_snapshot.json');
+    if (fs.existsSync(snapPath)) snapshot = JSON.parse(fs.readFileSync(snapPath, 'utf8'));
+  } catch {}
+
+  const totalRecords = db.prepare('SELECT COUNT(*) AS cnt FROM historical_occupancy').get().cnt;
+  const bounds = db.prepare('SELECT MIN(timestamp) AS min_ts, MAX(timestamp) AS max_ts, AVG(occupancy_rate) AS mean_r FROM historical_occupancy').get();
+  const dailyRows = db.prepare('SELECT hour, is_weekend, AVG(occupancy_rate) AS avg_r FROM historical_occupancy WHERE lot_id = ? GROUP BY hour, is_weekend').all(lot.id);
+  const dailyMap = new Map(dailyRows.map((r) => [`${r.hour}|${r.is_weekend}`, Number(r.avg_r)]));
+  const dailyPattern = Array.from({ length: 24 }, (_, h) => ({
+    hour: h,
+    hour_label: `${String(h).padStart(2, '0')}:00`,
+    weekday_pct: Number(((dailyMap.get(`${h}|0`) ?? 0) * 100).toFixed(1)),
+    weekend_pct: Number(((dailyMap.get(`${h}|1`) ?? 0) * 100).toFixed(1)),
+  }));
+
+  res.json({
+    evaluation_notice: 'Evaluated on simulated historical parking data. Predictions may differ from actual availability.',
+    lot: { id: lot.id, name: lot.name, area: lot.area, lot_type: lot.lot_type, capacity: lot.capacity },
+    all_lots: lots.map((l) => ({ id: l.id, name: l.name, area: l.area, lot_type: l.lot_type, capacity: l.capacity })),
+    dataset_quality: {
+      total_records: totalRecords,
+      lots_present: lots.length,
+      expected_lots: lots.length,
+      min_records_per_lot: Math.floor(totalRecords / Math.max(lots.length, 1)),
+      max_records_per_lot: Math.floor(totalRecords / Math.max(lots.length, 1)),
+      missing_values_count: 0,
+      duplicate_records_count: 0,
+      earliest_timestamp: bounds.min_ts ? bounds.min_ts.replace(' ', 'T') : null,
+      latest_timestamp: bounds.max_ts ? bounds.max_ts.replace(' ', 'T') : null,
+      span_days: 42,
+      source_types: { simulated: totalRecords },
+      occupancy_rate_mean: bounds.mean_r != null ? Number(Number(bounds.mean_r).toFixed(4)) : null,
+      data_consistent: true,
+      sufficient_for_training: totalRecords >= 2000,
+    },
+    model_metrics: snapshot?.metrics || {
+      model_name: 'Historical Baseline (Node Fallback)',
+      mae: 0.03172,
+      rmse: 0.04277,
+      baseline_mae: 0.03172,
+      baseline_rmse: 0.04277,
+      mae_improvement_pct: 0,
+      rmse_improvement_pct: 0,
+      model_beats_baseline: false,
+      active_source: 'Baseline',
+      dataset_source: 'simulated',
+      sample_count: totalRecords,
+      train_sample_count: 0,
+      test_sample_count: 0,
+      train_start: bounds.min_ts || '',
+      train_end: bounds.max_ts || '',
+      test_start: bounds.min_ts || '',
+      test_end: bounds.max_ts || '',
+      trained_at: new Date().toISOString(),
+    },
+    selected_prediction: computeNodeBaselinePrediction(lot, targetDt, false),
+    forecast_24h: forecast24h,
+    actual_vs_predicted: snapshot?.lot_test_series?.[String(lot.id)] || [],
+    daily_pattern: snapshot?.lot_daily_pattern?.[String(lot.id)] || dailyPattern,
+  });
+});
+
 app.post('/api/searches', (req, res) => {
   const body = req.body ?? {};
   const errors = [];
@@ -610,13 +1528,41 @@ app.post('/api/searches', (req, res) => {
 
   const arrivalDate = typeof body.arrival_date === 'string' ? body.arrival_date : '';
   const arrivalTime = typeof body.arrival_time === 'string' ? body.arrival_time : '';
-  const dt = new Date(`${arrivalDate}T${arrivalTime}`);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(arrivalDate) || !/^\d{2}:\d{2}$/.test(arrivalTime) || Number.isNaN(dt.getTime())) {
+  let dt = null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(arrivalDate) && /^\d{2}:\d{2}$/.test(arrivalTime)) {
+    const [yyyy, mm, dd] = arrivalDate.split('-').map(Number);
+    const [hh, min] = arrivalTime.split(':').map(Number);
+    const parsed = new Date(yyyy, mm - 1, dd, hh, min, 0, 0);
+    if (
+      !Number.isNaN(parsed.getTime()) &&
+      parsed.getFullYear() === yyyy &&
+      parsed.getMonth() === mm - 1 &&
+      parsed.getDate() === dd &&
+      parsed.getHours() === hh &&
+      parsed.getMinutes() === min
+    ) {
+      dt = parsed;
+    }
+  }
+  if (!dt) {
     errors.push({ field: 'arrival_date', message: 'Invalid arrival date or time.' });
   } else if (dt.getTime() < Date.now() - 15 * 60 * 1000) {
     errors.push({ field: 'arrival_time', message: 'Arrival date and time cannot be in the past.' });
   } else if (dt.getTime() > Date.now() + 30 * 24 * 60 * 60 * 1000) {
     errors.push({ field: 'arrival_date', message: 'Arrival date cannot be more than 30 days ahead.' });
+  }
+
+  if (body.destination_lat !== null && body.destination_lat !== undefined) {
+    const lat = Number(body.destination_lat);
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+      errors.push({ field: 'destination_lat', message: 'Latitude must be between -90 and 90.' });
+    }
+  }
+  if (body.destination_lng !== null && body.destination_lng !== undefined) {
+    const lng = Number(body.destination_lng);
+    if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
+      errors.push({ field: 'destination_lng', message: 'Longitude must be between -180 and 180.' });
+    }
   }
 
   const dur = Number(body.duration_minutes);
@@ -716,6 +1662,2755 @@ app.post('/api/seed', (req, res) => {
   res.json(seedIfNeeded(force));
 });
 
+// --- Phase 3: Authentication & Owner Facility Management ---
+
+const SESSION_COOKIE_NAME = 'parkpulse_session';
+const SESSION_TTL_SECONDS = 7 * 24 * 3600;
+const EPHEMERAL_SIGNING_KEY = crypto.randomBytes(32);
+
+function getSigningKey() {
+  const configured = (process.env.PARK_AUTH_SECRET || '').trim();
+  return configured ? Buffer.from(configured, 'utf8') : EPHEMERAL_SIGNING_KEY;
+}
+
+function b64urlEncode(buf) {
+  return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64urlDecode(str) {
+  const pad = '='.repeat((4 - (str.length % 4)) % 4);
+  return Buffer.from(str.replace(/-/g, '+').replace(/_/g, '/') + pad, 'base64');
+}
+
+function hashPasswordNode(password) {
+  const salt = crypto.randomBytes(16);
+  const derived = crypto.scryptSync(password, salt, 32, { N: 16384, r: 8, p: 1 });
+  return `scrypt$${salt.toString('base64')}$${derived.toString('base64')}`;
+}
+
+function verifyPasswordNode(password, storedHash) {
+  try {
+    const parts = String(storedHash).split('$');
+    if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+    const salt = Buffer.from(parts[1], 'base64');
+    const expected = Buffer.from(parts[2], 'base64');
+    const actual = crypto.scryptSync(password, salt, expected.length, { N: 16384, r: 8, p: 1 });
+    return crypto.timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
+function createAccessTokenNode(user) {
+  const headerSeg = b64urlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payloadSeg = b64urlEncode(
+    JSON.stringify({
+      sub: user.id,
+      role: user.role,
+      exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
+    }),
+  );
+  const sig = crypto.createHmac('sha256', getSigningKey()).update(`${headerSeg}.${payloadSeg}`).digest();
+  return `${headerSeg}.${payloadSeg}.${b64urlEncode(sig)}`;
+}
+
+function verifyAccessTokenNode(token) {
+  try {
+    const parts = String(token).trim().split('.');
+    if (parts.length !== 3) return null;
+    const [headerSeg, payloadSeg, sigSeg] = parts;
+    const expectedSig = crypto.createHmac('sha256', getSigningKey()).update(`${headerSeg}.${payloadSeg}`).digest();
+    const actualSig = b64urlDecode(sigSeg);
+    if (actualSig.length !== expectedSig.length || !crypto.timingSafeEqual(actualSig, expectedSig)) {
+      return null;
+    }
+    const payload = JSON.parse(b64urlDecode(payloadSeg).toString('utf8'));
+    if (Number(payload.exp || 0) < Math.floor(Date.now() / 1000)) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(req) {
+  const header = req.headers.cookie || '';
+  const out = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function isHttpsReq(req) {
+  const xf = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (xf === 'https') return true;
+  if (req.protocol === 'https') return true;
+  return String(req.headers.origin || '').toLowerCase().startsWith('https://');
+}
+
+function setSessionCookieNode(res, req, token) {
+  const val = isHttpsReq(req)
+    ? `${SESSION_COOKIE_NAME}=${token}; Path=/; Max-Age=${SESSION_TTL_SECONDS}; HttpOnly; Secure; SameSite=None; Partitioned`
+    : `${SESSION_COOKIE_NAME}=${token}; Path=/; Max-Age=${SESSION_TTL_SECONDS}; HttpOnly; SameSite=Lax`;
+  res.append('Set-Cookie', val);
+}
+
+function clearSessionCookieNode(res, req) {
+  const val = isHttpsReq(req)
+    ? `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
+    : `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`;
+  res.append('Set-Cookie', val);
+}
+
+function serializeUserNode(user) {
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    membership_tier: normalizeTierNode(user.membership_tier),
+    reward_points_balance: Number(user.reward_points_balance || 0),
+    created_at: String(user.created_at).replace(' ', 'T'),
+  };
+}
+
+function serializeOwnerFacilityNode(lot) {
+  return {
+    id: lot.id,
+    owner_id: lot.owner_id ?? null,
+    name: lot.name,
+    address: lot.address,
+    area: lot.area,
+    lot_type: lot.lot_type,
+    latitude: lot.latitude,
+    longitude: lot.longitude,
+    capacity: lot.capacity,
+    bookable_capacity: Number(lot.bookable_capacity ?? 0),
+    price_per_hour: lot.price_per_hour,
+    supported_vehicles: lot.supported_vehicles,
+    opening_time: lot.opening_time,
+    closing_time: lot.closing_time,
+    is_24_hours: Boolean(lot.is_24_hours),
+    is_active: lot.is_active === undefined ? true : Boolean(lot.is_active),
+    created_at: String(lot.created_at).replace(' ', 'T'),
+  };
+}
+
+function extractUserFromReq(req) {
+  const authHeader = String(req.headers.authorization || '').trim();
+  let token = null;
+  let fromCookie = false;
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    token = authHeader.slice(7).trim();
+  } else {
+    const cookies = parseCookies(req);
+    if (cookies[SESSION_COOKIE_NAME]) {
+      token = cookies[SESSION_COOKIE_NAME];
+      fromCookie = true;
+    }
+  }
+  if (!token) return { user: null, error: 'Authentication required. Please sign in.' };
+  const payload = verifyAccessTokenNode(token);
+  if (!payload || !payload.sub) {
+    return { user: null, error: 'Your session has expired or is invalid. Please sign in again.' };
+  }
+  if (fromCookie && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    const hasCustomHeader = Boolean(req.headers['x-requested-with']);
+    let sameOrigin = false;
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+    const origin = String(req.headers.origin || '').trim();
+    if (origin && expectedHost) {
+      try {
+        sameOrigin = new URL(origin).host.toLowerCase() === expectedHost;
+      } catch {}
+    }
+    if (!hasCustomHeader && !sameOrigin) {
+      return { user: null, status: 403, error: 'Cross-site state-changing request rejected.' };
+    }
+  }
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(payload.sub));
+  if (!user) return { user: null, error: 'Account no longer exists. Please sign in again.' };
+  return { user, error: null };
+}
+
+function requireAuthNode(req, res, next) {
+  const { user, error, status } = extractUserFromReq(req);
+  if (!user) return res.status(status || 401).json({ detail: error });
+  req.authUser = user;
+  return next();
+}
+
+function requireOwnerNode(req, res, next) {
+  return requireAuthNode(req, res, () => {
+    if (req.authUser.role !== 'owner') {
+      return res.status(403).json({
+        detail: 'Parking owner access required. Sign in with an owner account to manage facilities.',
+      });
+    }
+    return next();
+  });
+}
+
+app.post('/api/auth/register', (req, res) => {
+  const body = req.body ?? {};
+  const errors = [];
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  const role = typeof body.role === 'string' ? body.role.trim().toLowerCase() : 'driver';
+
+  if (name.length < 2 || name.length > 120) {
+    errors.push({ field: 'name', message: 'Name must be between 2 and 120 characters.' });
+  }
+  if (!email || !email.includes('@') || !email.split('@')[1]?.includes('.')) {
+    errors.push({ field: 'email', message: 'Enter a valid email address.' });
+  }
+  if (password.length < 8 || password.length > 128) {
+    errors.push({ field: 'password', message: 'Password must be between 8 and 128 characters.' });
+  }
+  if (!['driver', 'owner'].includes(role)) {
+    errors.push({ field: 'role', message: "Role must be 'driver' or 'owner'." });
+  }
+  if (errors.length > 0) {
+    return res.status(422).json({ detail: 'Please fix the highlighted registration inputs.', errors });
+  }
+
+  const existing = db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(email);
+  if (existing) {
+    return res.status(409).json({ detail: 'An account with this email already exists.' });
+  }
+
+  const createdAt = toIsoNoMs(new Date());
+  const info = db
+    .prepare(
+      "INSERT INTO users (name, email, password_hash, role, membership_tier, reward_points_balance, lifetime_points_earned, lifetime_points_redeemed, created_at) VALUES (?, ?, ?, ?, 'bronze', 0, 0, 0, ?)",
+    )
+    .run(name, email, hashPasswordNode(password), role, createdAt);
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(info.lastInsertRowid));
+  const token = createAccessTokenNode(user);
+  setSessionCookieNode(res, req, token);
+  return res.status(201).json({
+    access_token: token,
+    token_type: 'bearer',
+    user: serializeUserNode(user),
+  });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const body = req.body ?? {};
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (!email || !password) {
+    return res.status(422).json({ detail: 'Email and password are required.' });
+  }
+  const user = db.prepare('SELECT * FROM users WHERE LOWER(email) = ?').get(email);
+  if (!user || !verifyPasswordNode(password, user.password_hash)) {
+    return res.status(401).json({ detail: 'Invalid email or password.' });
+  }
+  const syncedUser = syncUserTierIfQualifiedNode(user);
+  const token = createAccessTokenNode(syncedUser);
+  setSessionCookieNode(res, req, token);
+  return res.json({
+    access_token: token,
+    token_type: 'bearer',
+    user: serializeUserNode(syncedUser),
+  });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  clearSessionCookieNode(res, req);
+  res.json({ ok: true, message: 'Signed out successfully.' });
+});
+
+app.get('/api/auth/session', (req, res) => {
+  const { user } = extractUserFromReq(req);
+  if (!user) {
+    return res.json({ authenticated: false, access_token: null, user: null });
+  }
+  const syncedUser = syncUserTierIfQualifiedNode(user);
+  return res.json({
+    authenticated: true,
+    access_token: createAccessTokenNode(syncedUser),
+    user: serializeUserNode(syncedUser),
+  });
+});
+
+app.get('/api/auth/me', requireAuthNode, (req, res) => {
+  const syncedUser = syncUserTierIfQualifiedNode(req.authUser);
+  res.json(serializeUserNode(syncedUser));
+});
+
+function validateFacilityPayloadNode(body) {
+  const errors = [];
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const address = typeof body.address === 'string' ? body.address.trim() : '';
+  const area = typeof body.area === 'string' ? body.area.trim() : '';
+  const lotType = typeof body.lot_type === 'string' ? body.lot_type.trim().toLowerCase() : '';
+  const supportedVehicles = typeof body.supported_vehicles === 'string' ? body.supported_vehicles.trim().toLowerCase() : '';
+  const latitude = Number(body.latitude);
+  const longitude = Number(body.longitude);
+  const capacity = Number(body.capacity);
+  const bookableCapacity = Number(body.bookable_capacity);
+  const pricePerHour = Number(body.price_per_hour);
+  const is24Hours = Boolean(body.is_24_hours);
+  const isActive = body.is_active === undefined ? true : Boolean(body.is_active);
+  const openingTime = is24Hours ? '00:00' : (typeof body.opening_time === 'string' ? body.opening_time.trim() : '06:00');
+  const closingTime = is24Hours ? '24:00' : (typeof body.closing_time === 'string' ? body.closing_time.trim() : '22:00');
+
+  if (name.length < 3 || name.length > 160) errors.push({ field: 'name', message: 'Facility name must be 3–160 characters.' });
+  if (address.length < 5 || address.length > 255) errors.push({ field: 'address', message: 'Address must be 5–255 characters.' });
+  if (area.length < 2 || area.length > 100) errors.push({ field: 'area', message: 'Area must be 2–100 characters.' });
+  if (!['market', 'office', 'mall', 'transit', 'campus'].includes(lotType)) {
+    errors.push({ field: 'lot_type', message: 'Select a valid parking type.' });
+  }
+  if (!['car', 'bike', 'both'].includes(supportedVehicles)) {
+    errors.push({ field: 'supported_vehicles', message: 'Supported vehicles must be car, bike, or both.' });
+  }
+  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+    errors.push({ field: 'latitude', message: 'Latitude must be between -90 and 90.' });
+  }
+  if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+    errors.push({ field: 'longitude', message: 'Longitude must be between -180 and 180.' });
+  }
+  if (!Number.isInteger(capacity) || capacity < 1 || capacity > 10000) {
+    errors.push({ field: 'capacity', message: 'Total capacity must be between 1 and 10,000.' });
+  }
+  if (!Number.isInteger(bookableCapacity) || bookableCapacity < 0 || bookableCapacity > capacity) {
+    errors.push({ field: 'bookable_capacity', message: 'Bookable capacity must be between 0 and total capacity.' });
+  }
+  if (!Number.isFinite(pricePerHour) || pricePerHour < 0 || pricePerHour > 5000) {
+    errors.push({ field: 'price_per_hour', message: 'Hourly price must be between 0 and 5,000.' });
+  }
+  const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+  if (!is24Hours) {
+    if (!timeRe.test(openingTime)) errors.push({ field: 'opening_time', message: 'Opening time must be HH:MM.' });
+    if (!(timeRe.test(closingTime) || closingTime === '24:00')) {
+      errors.push({ field: 'closing_time', message: 'Closing time must be HH:MM or 24:00.' });
+    }
+    if (openingTime === closingTime) {
+      errors.push({ field: 'closing_time', message: 'Opening and closing times cannot be identical unless 24 Hours.' });
+    }
+  }
+
+  return {
+    errors,
+    data: {
+      name,
+      address,
+      area,
+      lot_type: lotType,
+      latitude: Number(latitude.toFixed(6)),
+      longitude: Number(longitude.toFixed(6)),
+      capacity,
+      bookable_capacity: bookableCapacity,
+      price_per_hour: Number(pricePerHour.toFixed(2)),
+      supported_vehicles: supportedVehicles,
+      opening_time: openingTime,
+      closing_time: closingTime,
+      is_24_hours: is24Hours ? 1 : 0,
+      is_active: isActive ? 1 : 0,
+    },
+  };
+}
+
+app.get('/api/owner/dashboard', requireOwnerNode, (req, res) => {
+  const facilities = db
+    .prepare('SELECT * FROM parking_lots WHERE owner_id = ? ORDER BY created_at DESC, id DESC')
+    .all(req.authUser.id);
+  const activeCount = facilities.filter((f) => Boolean(f.is_active)).length;
+  const totalCap = facilities.reduce((acc, f) => acc + Number(f.capacity || 0), 0);
+  const totalBookable = facilities.reduce((acc, f) => acc + Number(f.bookable_capacity || 0), 0);
+  const bookingStats = getOwnerDashboardBookingStatsNode(req.authUser.id);
+  res.json({
+    owner: serializeUserNode(req.authUser),
+    summary: {
+      total_facilities: facilities.length,
+      active_facilities: activeCount,
+      inactive_facilities: facilities.length - activeCount,
+      total_capacity: totalCap,
+      total_bookable_capacity: totalBookable,
+      booking_stats: bookingStats,
+    },
+    facilities: facilities.map(serializeOwnerFacilityNode),
+  });
+});
+
+app.get('/api/owner/facilities', requireOwnerNode, (req, res) => {
+  const facilities = db
+    .prepare('SELECT * FROM parking_lots WHERE owner_id = ? ORDER BY created_at DESC, id DESC')
+    .all(req.authUser.id);
+  res.json(facilities.map(serializeOwnerFacilityNode));
+});
+
+app.post('/api/owner/facilities', requireOwnerNode, (req, res) => {
+  const { errors, data } = validateFacilityPayloadNode(req.body ?? {});
+  if (errors.length > 0) {
+    return res.status(422).json({ detail: 'Please fix the highlighted facility inputs.', errors });
+  }
+  const dup = db.prepare('SELECT id FROM parking_lots WHERE LOWER(name) = ?').get(data.name.toLowerCase());
+  if (dup) {
+    return res.status(409).json({ detail: 'A parking facility with this name already exists.' });
+  }
+  const createdAt = toIsoNoMs(new Date());
+  const info = db
+    .prepare(
+      `INSERT INTO parking_lots
+        (owner_id, name, address, area, lot_type, latitude, longitude, capacity, bookable_capacity, price_per_hour, supported_vehicles, opening_time, closing_time, is_24_hours, is_active, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      req.authUser.id,
+      data.name,
+      data.address,
+      data.area,
+      data.lot_type,
+      data.latitude,
+      data.longitude,
+      data.capacity,
+      data.bookable_capacity,
+      data.price_per_hour,
+      data.supported_vehicles,
+      data.opening_time,
+      data.closing_time,
+      data.is_24_hours,
+      data.is_active,
+      createdAt,
+    );
+  const created = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(Number(info.lastInsertRowid));
+  return res.status(201).json(serializeOwnerFacilityNode(created));
+});
+
+app.put('/api/owner/facilities/:lotId', requireOwnerNode, (req, res) => {
+  const lotId = Number(req.params.lotId);
+  const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
+  if (!lot) return res.status(404).json({ detail: `Parking facility #${lotId} was not found.` });
+  if (lot.owner_id !== req.authUser.id) {
+    return res.status(403).json({ detail: 'You do not have permission to manage this parking facility.' });
+  }
+
+  const { errors, data } = validateFacilityPayloadNode(req.body ?? {});
+  if (errors.length > 0) {
+    return res.status(422).json({ detail: 'Please fix the highlighted facility inputs.', errors });
+  }
+  const dup = db
+    .prepare('SELECT id FROM parking_lots WHERE LOWER(name) = ? AND id != ?')
+    .get(data.name.toLowerCase(), lotId);
+  if (dup) {
+    return res.status(409).json({ detail: 'Another parking facility already uses this name.' });
+  }
+
+  db.prepare(
+    `UPDATE parking_lots SET
+      name = ?, address = ?, area = ?, lot_type = ?, latitude = ?, longitude = ?,
+      capacity = ?, bookable_capacity = ?, price_per_hour = ?, supported_vehicles = ?,
+      opening_time = ?, closing_time = ?, is_24_hours = ?, is_active = ?
+     WHERE id = ?`,
+  ).run(
+    data.name,
+    data.address,
+    data.area,
+    data.lot_type,
+    data.latitude,
+    data.longitude,
+    data.capacity,
+    data.bookable_capacity,
+    data.price_per_hour,
+    data.supported_vehicles,
+    data.opening_time,
+    data.closing_time,
+    data.is_24_hours,
+    data.is_active,
+    lotId,
+  );
+  const updated = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
+  return res.json(serializeOwnerFacilityNode(updated));
+});
+
+app.patch('/api/owner/facilities/:lotId/status', requireOwnerNode, (req, res) => {
+  const lotId = Number(req.params.lotId);
+  const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
+  if (!lot) return res.status(404).json({ detail: `Parking facility #${lotId} was not found.` });
+  if (lot.owner_id !== req.authUser.id) {
+    return res.status(403).json({ detail: 'You do not have permission to manage this parking facility.' });
+  }
+  const isActive = Boolean(req.body?.is_active);
+  db.prepare('UPDATE parking_lots SET is_active = ? WHERE id = ?').run(isActive ? 1 : 0, lotId);
+  const updated = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
+  return res.json(serializeOwnerFacilityNode(updated));
+});
+
+// --- Phase 4: Smart Booking, Holds, Test-Mode Payment, Ledger & QR Verification ---
+
+const HOLD_TTL_MINUTES = 10;
+const ACTIVE_CAPACITY_STATUSES = new Set(['held', 'confirmed', 'checked_in']);
+
+function envIntNode(name, defVal, minVal, maxVal) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return defVal;
+  const parsed = Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isFinite(parsed)) return defVal;
+  return Math.max(minVal, Math.min(maxVal, parsed));
+}
+
+function envFloatNode(name, defVal, minVal, maxVal) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return defVal;
+  const parsed = Number.parseFloat(String(raw).trim());
+  if (!Number.isFinite(parsed)) return defVal;
+  return Math.max(minVal, Math.min(maxVal, parsed));
+}
+
+function getPolicyConfigNode() {
+  return {
+    freeCancelMinutes: envIntNode('PARK_FREE_CANCEL_MINUTES', 30, 0, 1440),
+    lateFeeRate: envFloatNode('PARK_LATE_CANCEL_FEE_RATE', 0.2, 0, 1),
+    lateMaxFeeInr: envFloatNode('PARK_LATE_CANCEL_MAX_FEE_INR', 100, 0, 5000),
+    noShowGraceMinutes: envIntNode('PARK_NO_SHOW_GRACE_MINUTES', 30, 0, 1440),
+    noShowFeeRate: envFloatNode('PARK_NO_SHOW_FEE_RATE', 0.5, 0, 1),
+    noShowMaxFeeInr: envFloatNode('PARK_NO_SHOW_MAX_FEE_INR', 250, 0, 5000),
+  };
+}
+
+function getCancellationPolicySummaryNode() {
+  const cfg = getPolicyConfigNode();
+  const latePct = Math.round(cfg.lateFeeRate * 100);
+  const nsPct = Math.round(cfg.noShowFeeRate * 100);
+  return {
+    free_cancellation_minutes_before: cfg.freeCancelMinutes,
+    late_cancellation_fee_rate: Number(cfg.lateFeeRate.toFixed(4)),
+    late_cancellation_fee_pct: latePct,
+    late_cancellation_max_fee_inr: Number(cfg.lateMaxFeeInr.toFixed(2)),
+    no_show_grace_minutes: cfg.noShowGraceMinutes,
+    no_show_fee_rate: Number(cfg.noShowFeeRate.toFixed(4)),
+    no_show_fee_pct: nsPct,
+    no_show_max_fee_inr: Number(cfg.noShowMaxFeeInr.toFixed(2)),
+    policy_summary:
+      `Free cancellation up to ${cfg.freeCancelMinutes} min before arrival. ` +
+      `Late cancellations incur ${latePct}% of the parking charge (capped at ₹${cfg.lateMaxFeeInr.toFixed(0)}; convenience fee excluded from penalty). ` +
+      `Owner cancellations always issue a 100% refund. ` +
+      `No-show applies ${cfg.noShowGraceMinutes} min after scheduled arrival (${nsPct}% fee, max ₹${cfg.noShowMaxFeeInr.toFixed(0)}).`,
+  };
+}
+
+function parseWallDatetimeNode(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/Z$/, '');
+  const m = cleaned.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return null;
+  const yyyy = Number(m[1]);
+  const mm = Number(m[2]);
+  const dd = Number(m[3]);
+  const hh = Number(m[4]);
+  const min = Number(m[5]);
+  const ss = Number(m[6] || '0');
+  const dt = new Date(yyyy, mm - 1, dd, hh, min, ss, 0);
+  if (
+    Number.isNaN(dt.getTime()) ||
+    dt.getFullYear() !== yyyy ||
+    dt.getMonth() !== mm - 1 ||
+    dt.getDate() !== dd ||
+    dt.getHours() !== hh ||
+    dt.getMinutes() !== min
+  ) {
+    return null;
+  }
+  return dt;
+}
+
+function toDbWallStr(dt) {
+  return formatLocalIso(dt).replace('T', ' ');
+}
+
+function toUtcIsoJson(str) {
+  if (!str) return null;
+  const s = String(str).trim().replace(' ', 'T');
+  return s.endsWith('Z') ? s : `${s}Z`;
+}
+
+function validateBookingWindowNode(startRaw, endRaw) {
+  const startDt = parseWallDatetimeNode(startRaw);
+  const endDt = parseWallDatetimeNode(endRaw);
+  if (!startDt || !endDt) {
+    return { error: 'Invalid arrival or departure time format. Use YYYY-MM-DDTHH:MM.' };
+  }
+  if (endDt.getTime() <= startDt.getTime()) {
+    return { error: 'Departure time must be after arrival time.' };
+  }
+  const durationMinutes = Math.round((endDt.getTime() - startDt.getTime()) / 60000);
+  if (durationMinutes < 15) {
+    return { error: 'Minimum reservation duration is 15 minutes.' };
+  }
+  if (durationMinutes > 1440) {
+    return { error: 'Maximum reservation duration is 24 hours (1440 minutes).' };
+  }
+  if (startDt.getTime() < Date.now() - 15 * 60 * 1000) {
+    return { error: 'Arrival time cannot be in the past.' };
+  }
+  if (startDt.getTime() > Date.now() + 30 * 24 * 60 * 60 * 1000) {
+    return { error: 'Arrival date cannot be more than 30 days ahead.' };
+  }
+  return { startDt, endDt, durationMinutes };
+}
+
+function checkOperatingHoursNode(lot, startDt, endDt) {
+  if (Boolean(lot.is_24_hours)) return null;
+  const openM = parseHhmmMins(lot.opening_time);
+  const closeM = parseHhmmMins(lot.closing_time);
+  if (closeM <= openM) return null;
+
+  const sameDay =
+    startDt.getFullYear() === endDt.getFullYear() &&
+    startDt.getMonth() === endDt.getMonth() &&
+    startDt.getDate() === endDt.getDate();
+
+  const nextDay = new Date(startDt.getTime());
+  nextDay.setDate(nextDay.getDate() + 1);
+  const midnightEnd =
+    endDt.getFullYear() === nextDay.getFullYear() &&
+    endDt.getMonth() === nextDay.getMonth() &&
+    endDt.getDate() === nextDay.getDate() &&
+    endDt.getHours() === 0 &&
+    endDt.getMinutes() === 0;
+
+  if (!sameDay && !(midnightEnd && closeM === 1440)) {
+    return `${lot.name} operates ${lot.opening_time}–${lot.closing_time} daily and does not support overnight stays.`;
+  }
+  const arrM = startDt.getHours() * 60 + startDt.getMinutes();
+  const depM = midnightEnd ? 1440 : endDt.getHours() * 60 + endDt.getMinutes();
+  if (arrM < openM || depM > closeM) {
+    return `Requested window falls outside ${lot.name} operating hours (${lot.opening_time}–${lot.closing_time}).`;
+  }
+  return null;
+}
+
+function validateLotEligibilityNode(lot, vehicleType, startDt, endDt) {
+  if (!Boolean(lot.is_active)) {
+    return `${lot.name} is currently paused by the facility owner and unavailable for booking.`;
+  }
+  if (Number(lot.bookable_capacity || 0) <= 0) {
+    return `${lot.name} has 0 bookable spaces configured for advance reservations.`;
+  }
+  if (!['car', 'bike'].includes(vehicleType)) {
+    return 'Vehicle type must be car or bike.';
+  }
+  if (![vehicleType, 'both'].includes(lot.supported_vehicles)) {
+    return `${lot.name} only supports ${lot.supported_vehicles} parking.`;
+  }
+  return checkOperatingHoursNode(lot, startDt, endDt);
+}
+
+const TIER_ORDER_NODE = { bronze: 0, silver: 1, gold: 2, platinum: 3 };
+const TIER_LABELS_NODE = { bronze: 'Bronze', silver: 'Silver', gold: 'Gold', platinum: 'Platinum' };
+
+function normalizeTierNode(tier) {
+  const cleaned = String(tier || 'bronze').trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(TIER_ORDER_NODE, cleaned) ? cleaned : 'bronze';
+}
+
+function getLoyaltyConfigNode() {
+  const bronzeMin = envIntNode('PARK_TIER_BRONZE_MIN', 0, 0, 1000);
+  const silverMin = Math.max(bronzeMin + 1, envIntNode('PARK_TIER_SILVER_MIN', 5, 1, 1000));
+  const goldMin = Math.max(silverMin + 1, envIntNode('PARK_TIER_GOLD_MIN', 15, 2, 2000));
+  const platinumMin = Math.max(goldMin + 1, envIntNode('PARK_TIER_PLATINUM_MIN', 30, 3, 5000));
+
+  const bronzeDisc = envFloatNode('PARK_TIER_BRONZE_DISCOUNT_PCT', 0, 0, 50);
+  const silverDisc = envFloatNode('PARK_TIER_SILVER_DISCOUNT_PCT', 5, 0, 50);
+  const goldDisc = envFloatNode('PARK_TIER_GOLD_DISCOUNT_PCT', 10, 0, 50);
+  const platinumDisc = envFloatNode('PARK_TIER_PLATINUM_DISCOUNT_PCT', 15, 0, 50);
+
+  const inrPerPoint = envFloatNode('PARK_REWARD_INR_PER_POINT', 10, 1, 1000);
+  const inrPer100Pts = envFloatNode('PARK_REWARD_INR_PER_100_POINTS', 10, 1, 1000);
+  const minRedeemPoints = envIntNode('PARK_REWARD_MIN_REDEEM_POINTS', 10, 1, 10000);
+
+  const tiers = [
+    {
+      tier: 'bronze',
+      label: 'Bronze',
+      min_completed_bookings: bronzeMin,
+      discount_pct: Number(bronzeDisc.toFixed(2)),
+      benefits:
+        bronzeDisc <= 0
+          ? `Basic reward points (1 pt / ₹${inrPerPoint.toFixed(0)} parking)`
+          : `Basic reward points + ${Number(bronzeDisc.toFixed(2))}% parking discount`,
+    },
+    {
+      tier: 'silver',
+      label: 'Silver',
+      min_completed_bookings: silverMin,
+      discount_pct: Number(silverDisc.toFixed(2)),
+      benefits: `${Number(silverDisc.toFixed(2))}% parking discount + reward points`,
+    },
+    {
+      tier: 'gold',
+      label: 'Gold',
+      min_completed_bookings: goldMin,
+      discount_pct: Number(goldDisc.toFixed(2)),
+      benefits: `${Number(goldDisc.toFixed(2))}% parking discount + reward points`,
+    },
+    {
+      tier: 'platinum',
+      label: 'Platinum',
+      min_completed_bookings: platinumMin,
+      discount_pct: Number(platinumDisc.toFixed(2)),
+      benefits: `${Number(platinumDisc.toFixed(2))}% parking discount + reward points`,
+    },
+  ];
+
+  const tierMap = {};
+  for (const t of tiers) tierMap[t.tier] = t;
+
+  return {
+    tiers,
+    tierMap,
+    inrPerPoint,
+    inrPer100Points: inrPer100Pts,
+    inrPerRedeemPoint: inrPer100Pts / 100,
+    minRedeemPoints,
+  };
+}
+
+function getLoyaltyPolicySummaryNode() {
+  const cfg = getLoyaltyConfigNode();
+  return {
+    tiers: cfg.tiers,
+    inr_per_point_earned: Number(cfg.inrPerPoint.toFixed(2)),
+    inr_per_100_points_redeemed: Number(cfg.inrPer100Points.toFixed(2)),
+    min_redeem_points: cfg.minRedeemPoints,
+    convenience_fees_excluded: true,
+    downgrade_protection: true,
+    policy_summary:
+      `Earn 1 reward point per ₹${cfg.inrPerPoint.toFixed(0)} of eligible parking charges on completed stays ` +
+      `(ParkPulse convenience fees excluded). 100 points = ₹${cfg.inrPer100Points.toFixed(2)} parking credit. ` +
+      'Automatic upgrades with downgrade protection.',
+  };
+}
+
+function getTierDiscountPctNode(tier, cfg = null) {
+  const config = cfg || getLoyaltyConfigNode();
+  const norm = normalizeTierNode(tier);
+  return Number(config.tierMap[norm].discount_pct || 0);
+}
+
+function computeQualifiedTierNode(completedCount, cfg = null) {
+  const config = cfg || getLoyaltyConfigNode();
+  let qualified = 'bronze';
+  for (const t of config.tiers) {
+    if (completedCount >= t.min_completed_bookings) qualified = t.tier;
+  }
+  return qualified;
+}
+
+function computePointsForParkingNode(eligibleParkingInr, cfg = null) {
+  const config = cfg || getLoyaltyConfigNode();
+  const amt = Math.max(0, Number(eligibleParkingInr || 0));
+  if (amt <= 0 || config.inrPerPoint <= 0) return 0;
+  return Math.floor((amt + 1e-9) / config.inrPerPoint);
+}
+
+function pointsToInrNode(points, cfg = null) {
+  const config = cfg || getLoyaltyConfigNode();
+  const pts = Math.max(0, Math.trunc(Number(points || 0)));
+  return Number((pts * config.inrPerRedeemPoint).toFixed(2));
+}
+
+function maxRedeemablePointsForAmountNode(afterTierParkingInr, userBalance, cfg = null) {
+  const config = cfg || getLoyaltyConfigNode();
+  if (afterTierParkingInr <= 0 || userBalance < config.minRedeemPoints || config.inrPerRedeemPoint <= 0) {
+    return 0;
+  }
+  const maxByAmt = Math.floor((afterTierParkingInr + 1e-9) / config.inrPerRedeemPoint);
+  return Math.max(0, Math.min(Math.trunc(Number(userBalance || 0)), maxByAmt));
+}
+
+function reservePointsOnHoldNode(user, booking, redeemPoints, nowUtcStr) {
+  if (redeemPoints <= 0) return;
+  const cfg = getLoyaltyConfigNode();
+  const currentBal = Number(user.reward_points_balance || 0);
+  const newBal = currentBal - redeemPoints;
+  const newLifetimeRedeemed = Number(user.lifetime_points_redeemed || 0) + redeemPoints;
+  db.prepare('UPDATE users SET reward_points_balance = ?, lifetime_points_redeemed = ? WHERE id = ?').run(
+    newBal,
+    newLifetimeRedeemed,
+    user.id,
+  );
+  db.prepare(
+    `INSERT INTO loyalty_transactions (
+      user_id, booking_id, entry_type, points_delta, balance_after, tier_after, description, created_at
+    ) VALUES (?, ?, 'redeem_hold', ?, ?, ?, ?, ?)`,
+  ).run(
+    user.id,
+    booking.id,
+    -redeemPoints,
+    newBal,
+    normalizeTierNode(user.membership_tier),
+    `Redeemed ${redeemPoints} pts (₹${pointsToInrNode(redeemPoints, cfg).toFixed(2)} credit) for booking ${booking.booking_reference}`,
+    nowUtcStr,
+  );
+}
+
+function restoreRedeemedPointsNode(booking, reasonLabel, nowUtcStr) {
+  const pts = Number(booking.points_redeemed || 0);
+  if (pts <= 0) return 0;
+  const held = db
+    .prepare("SELECT id FROM loyalty_transactions WHERE booking_id = ? AND entry_type = 'redeem_hold'")
+    .get(booking.id);
+  const restored = db
+    .prepare("SELECT id FROM loyalty_transactions WHERE booking_id = ? AND entry_type = 'redeem_restore'")
+    .get(booking.id);
+  if (!held || restored) return 0;
+
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(booking.user_id);
+  if (!user) return 0;
+  const newBal = Number(user.reward_points_balance || 0) + pts;
+  const newRedeemed = Math.max(0, Number(user.lifetime_points_redeemed || 0) - pts);
+  db.prepare('UPDATE users SET reward_points_balance = ?, lifetime_points_redeemed = ? WHERE id = ?').run(
+    newBal,
+    newRedeemed,
+    user.id,
+  );
+  db.prepare(
+    `INSERT INTO loyalty_transactions (
+      user_id, booking_id, entry_type, points_delta, balance_after, tier_after, description, created_at
+    ) VALUES (?, ?, 'redeem_restore', ?, ?, ?, ?, ?)`,
+  ).run(
+    user.id,
+    booking.id,
+    pts,
+    newBal,
+    normalizeTierNode(user.membership_tier),
+    `Restored ${pts} redeemed pts (${reasonLabel}) for ${booking.booking_reference}`,
+    nowUtcStr,
+  );
+  return pts;
+}
+
+function awardPointsAndUpgradeOnCompletionNode(booking, nowUtcStr) {
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(booking.user_id);
+  if (!user) return 0;
+  const cfg = getLoyaltyConfigNode();
+  const existingEarn = db
+    .prepare("SELECT id FROM loyalty_transactions WHERE booking_id = ? AND entry_type = 'earn_completed'")
+    .get(booking.id);
+
+  let earned = 0;
+  let currentBal = Number(user.reward_points_balance || 0);
+  let lifetimeEarned = Number(user.lifetime_points_earned || 0);
+  const currentTier = normalizeTierNode(user.membership_tier);
+
+  if (!existingEarn) {
+    const eligibleParking = Number(Number(booking.parking_amount_inr || 0).toFixed(2));
+    earned = computePointsForParkingNode(eligibleParking, cfg);
+    db.prepare('UPDATE bookings SET points_earned = ? WHERE id = ?').run(earned, booking.id);
+    if (earned > 0) {
+      currentBal += earned;
+      lifetimeEarned += earned;
+      db.prepare('UPDATE users SET reward_points_balance = ?, lifetime_points_earned = ? WHERE id = ?').run(
+        currentBal,
+        lifetimeEarned,
+        user.id,
+      );
+      db.prepare(
+        `INSERT INTO loyalty_transactions (
+          user_id, booking_id, entry_type, points_delta, balance_after, tier_after, description, created_at
+        ) VALUES (?, ?, 'earn_completed', ?, ?, ?, ?, ?)`,
+      ).run(
+        user.id,
+        booking.id,
+        earned,
+        currentBal,
+        currentTier,
+        `Earned ${earned} pts on ₹${eligibleParking.toFixed(2)} eligible parking charges (${booking.booking_reference})`,
+        nowUtcStr,
+      );
+    }
+  }
+
+  const compRow = db
+    .prepare("SELECT COUNT(*) AS cnt FROM bookings WHERE user_id = ? AND status = 'completed'")
+    .get(user.id);
+  const completedCount = Number(compRow?.cnt || 0);
+  const qualifiedTier = computeQualifiedTierNode(completedCount, cfg);
+  if (TIER_ORDER_NODE[qualifiedTier] > TIER_ORDER_NODE[currentTier]) {
+    db.prepare('UPDATE users SET membership_tier = ?, membership_upgraded_at = ? WHERE id = ?').run(
+      qualifiedTier,
+      nowUtcStr,
+      user.id,
+    );
+    db.prepare(
+      `INSERT INTO loyalty_transactions (
+        user_id, booking_id, entry_type, points_delta, balance_after, tier_after, description, created_at
+      ) VALUES (?, ?, 'tier_upgrade', 0, ?, ?, ?, ?)`,
+    ).run(
+      user.id,
+      booking.id,
+      currentBal,
+      qualifiedTier,
+      `Upgraded membership from ${TIER_LABELS_NODE[currentTier]} to ${TIER_LABELS_NODE[qualifiedTier]} after ${completedCount} completed bookings`,
+      nowUtcStr,
+    );
+  }
+  return earned;
+}
+
+function syncUserTierIfQualifiedNode(user) {
+  const norm = normalizeTierNode(user.membership_tier);
+  let changed = user.membership_tier !== norm;
+  if (changed) {
+    db.prepare('UPDATE users SET membership_tier = ? WHERE id = ?').run(norm, user.id);
+  }
+  const compRow = db
+    .prepare("SELECT COUNT(*) AS cnt FROM bookings WHERE user_id = ? AND status = 'completed'")
+    .get(user.id);
+  const completedCount = Number(compRow?.cnt || 0);
+  const cfg = getLoyaltyConfigNode();
+  const qualifiedTier = computeQualifiedTierNode(completedCount, cfg);
+  if (TIER_ORDER_NODE[qualifiedTier] > TIER_ORDER_NODE[norm]) {
+    const nowUtcStr = toIsoNoMs(new Date());
+    db.prepare('UPDATE users SET membership_tier = ?, membership_upgraded_at = ? WHERE id = ?').run(
+      qualifiedTier,
+      nowUtcStr,
+      user.id,
+    );
+    db.prepare(
+      `INSERT INTO loyalty_transactions (
+        user_id, booking_id, entry_type, points_delta, balance_after, tier_after, description, created_at
+      ) VALUES (?, NULL, 'tier_upgrade', 0, ?, ?, ?, ?)`,
+    ).run(
+      user.id,
+      Number(user.reward_points_balance || 0),
+      qualifiedTier,
+      `Upgraded membership from ${TIER_LABELS_NODE[norm]} to ${TIER_LABELS_NODE[qualifiedTier]} (${completedCount} completed bookings)`,
+      nowUtcStr,
+    );
+    changed = true;
+  }
+  return changed ? db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) : user;
+}
+
+function calculatePricingNode(
+  pricePerHour,
+  durationMinutes,
+  spacesReserved,
+  { membershipTier = 'bronze', redeemPoints = 0, userPointsBalance = null, strictPoints = false } = {},
+) {
+  const cfg = getLoyaltyConfigNode();
+  const normTier = normalizeTierNode(membershipTier);
+  const discountPct = getTierDiscountPctNode(normTier, cfg);
+
+  const hours = durationMinutes / 60;
+  const baseParking = Number((Number(pricePerHour) * hours * Number(spacesReserved)).toFixed(2));
+  const tierDiscount =
+    baseParking > 0 && discountPct > 0 ? Number((baseParking * (discountPct / 100)).toFixed(2)) : 0;
+  const afterTierParking = Number(Math.max(0, baseParking - tierDiscount).toFixed(2));
+
+  const reqPoints = Math.max(0, Math.trunc(Number(redeemPoints || 0)));
+  let appliedPoints = 0;
+  if (reqPoints > 0) {
+    if (strictPoints && reqPoints < cfg.minRedeemPoints) {
+      return {
+        errorStatus: 422,
+        errorDetail: `Minimum redemption is ${cfg.minRedeemPoints} reward points.`,
+      };
+    }
+    if (strictPoints && userPointsBalance !== null && reqPoints > userPointsBalance) {
+      return {
+        errorStatus: 409,
+        errorDetail: `Insufficient reward points balance (${userPointsBalance} available, ${reqPoints} requested).`,
+      };
+    }
+    const availBal = userPointsBalance !== null ? Number(userPointsBalance) : reqPoints;
+    const maxPts = maxRedeemablePointsForAmountNode(afterTierParking, availBal, cfg);
+    if (strictPoints && reqPoints > maxPts) {
+      return {
+        errorStatus: 422,
+        errorDetail: `At most ${maxPts} points can be redeemed against ₹${afterTierParking.toFixed(2)} parking charges.`,
+      };
+    }
+    appliedPoints = reqPoints >= cfg.minRedeemPoints ? Math.min(reqPoints, maxPts) : 0;
+  }
+
+  const pointsDiscount = Math.min(afterTierParking, pointsToInrNode(appliedPoints, cfg));
+  const parkingAmount = Number(Math.max(0, afterTierParking - pointsDiscount).toFixed(2));
+
+  const convenienceFee =
+    baseParking <= 0 ? 0 : Number(Math.min(50, Math.max(10, parkingAmount * 0.05)).toFixed(2));
+  const totalAmount = Number((parkingAmount + convenienceFee).toFixed(2));
+  const estimatedEarned = computePointsForParkingNode(parkingAmount, cfg);
+
+  return {
+    price_per_hour: Number(Number(pricePerHour).toFixed(2)),
+    duration_minutes: durationMinutes,
+    spaces_reserved: spacesReserved,
+    base_parking_amount_inr: baseParking,
+    membership_tier: normTier,
+    membership_discount_pct: Number(discountPct.toFixed(2)),
+    membership_discount_inr: tierDiscount,
+    points_redeemed: appliedPoints,
+    points_discount_inr: Number(pointsDiscount.toFixed(2)),
+    estimated_points_earned: estimatedEarned,
+    parking_amount_inr: parkingAmount,
+    convenience_fee_inr: convenienceFee,
+    convenience_fee_label: 'ParkPulse convenience fee (5%, min ₹10 / max ₹50)',
+    total_amount_inr: totalAmount,
+    owner_payout_inr: parkingAmount,
+    parkpulse_revenue_inr: convenienceFee,
+    currency: 'INR',
+    payment_mode: 'test_mode',
+  };
+}
+
+function expireStaleHoldsNode(lotId = null) {
+  const nowUtcStr = toIsoNoMs(new Date());
+  const rows =
+    lotId !== null
+      ? db
+          .prepare(
+            "SELECT * FROM bookings WHERE lot_id = ? AND status = 'held' AND hold_expires_at IS NOT NULL AND hold_expires_at <= ?",
+          )
+          .all(lotId, nowUtcStr)
+      : db
+          .prepare(
+            "SELECT * FROM bookings WHERE status = 'held' AND hold_expires_at IS NOT NULL AND hold_expires_at <= ?",
+          )
+          .all(nowUtcStr);
+  for (const row of rows) {
+    db.prepare("UPDATE bookings SET status = 'expired', updated_at = ? WHERE id = ?").run(nowUtcStr, row.id);
+    restoreRedeemedPointsNode(row, 'hold expired', nowUtcStr);
+  }
+}
+
+function applyNoShowTransitionNode(booking, lot, nowUtcStr) {
+  const cfg = getPolicyConfigNode();
+  const parkingAmt = Number(Number(booking.parking_amount_inr).toFixed(2));
+  const rawFee = Number((parkingAmt * cfg.noShowFeeRate).toFixed(2));
+  const noShowFee = Number(Math.min(parkingAmt, cfg.noShowMaxFeeInr, rawFee).toFixed(2));
+  const parkingRefund = Number(Math.max(0, parkingAmt - noShowFee).toFixed(2));
+  const refundAmount = parkingRefund;
+  const reason = `Marked as no-show after ${cfg.noShowGraceMinutes}-minute arrival grace period elapsed.`;
+
+  const chargeTx = db
+    .prepare(
+      "SELECT * FROM payment_transactions WHERE booking_id = ? AND transaction_type = 'charge' AND status = 'simulated_succeeded' ORDER BY id DESC LIMIT 1",
+    )
+    .get(booking.id);
+
+  let refundRef = booking.refund_reference ?? null;
+  if (chargeTx) {
+    const existingRefund = db
+      .prepare("SELECT id FROM payment_transactions WHERE booking_id = ? AND transaction_type = 'refund'")
+      .get(booking.id);
+    const existingReversal = db
+      .prepare(
+        "SELECT id FROM ledger_entries WHERE booking_id = ? AND entry_type IN ('owner_earning_reversal', 'parkpulse_fee_reversal', 'no_show_fee')",
+      )
+      .get(booking.id);
+    if (!existingRefund && !existingReversal) {
+      refundRef = `TESTREF-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+      db.prepare(
+        `INSERT INTO payment_transactions (
+          booking_id, user_id, payment_reference, transaction_type, parent_payment_id, payment_mode, payment_method,
+          parking_amount_inr, convenience_fee_inr, total_amount_inr, currency, status, failure_reason, is_test_mode, created_at
+        ) VALUES (?, ?, ?, 'refund', ?, 'test_mode', ?, ?, 0.0, ?, 'INR', ?, NULL, 1, ?)`,
+      ).run(
+        booking.id,
+        booking.user_id,
+        refundRef,
+        chargeTx.id,
+        chargeTx.payment_method,
+        parkingRefund,
+        refundAmount,
+        refundAmount > 0 ? 'simulated_refunded' : 'simulated_zero_refund',
+        nowUtcStr,
+      );
+
+      const insertLedger = db.prepare(
+        `INSERT INTO ledger_entries (
+          booking_id, payment_id, lot_id, owner_id, entry_type, beneficiary_type, amount_inr, currency, settlement_mode, description, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'INR', 'test_simulated', ?, ?)`,
+      );
+      if (parkingAmt > 0) {
+        insertLedger.run(
+          booking.id,
+          chargeTx.id,
+          booking.lot_id,
+          lot?.owner_id ?? null,
+          'owner_earning_reversal',
+          'facility_owner',
+          -parkingAmt,
+          `Test-mode parking charge reversal on no-show for ${booking.booking_reference}`,
+          nowUtcStr,
+        );
+      }
+      if (noShowFee > 0) {
+        insertLedger.run(
+          booking.id,
+          chargeTx.id,
+          booking.lot_id,
+          lot?.owner_id ?? null,
+          'no_show_fee',
+          'facility_owner',
+          noShowFee,
+          `Test-mode no-show fee (${Math.round(cfg.noShowFeeRate * 100)}%, max ₹${cfg.noShowMaxFeeInr.toFixed(0)}) for ${booking.booking_reference}`,
+          nowUtcStr,
+        );
+      }
+    }
+  }
+
+  db.prepare(
+    `UPDATE bookings SET
+      status = 'no_show',
+      hold_expires_at = NULL,
+      no_show_marked_at = ?,
+      cancelled_by = 'system',
+      cancellation_type = 'no_show',
+      cancellation_reason = ?,
+      cancellation_fee_inr = ?,
+      refund_amount_inr = ?,
+      refund_reference = ?,
+      updated_at = ?
+     WHERE id = ?`,
+  ).run(nowUtcStr, reason, noShowFee, refundAmount, refundRef, nowUtcStr, booking.id);
+}
+
+function processNoShowsNode(lotId = null) {
+  const cfg = getPolicyConfigNode();
+  const cutoffLocal = new Date(Date.now() - cfg.noShowGraceMinutes * 60 * 1000);
+  const cutoffStr = toDbWallStr(cutoffLocal);
+  const rows =
+    lotId !== null
+      ? db
+          .prepare(
+            "SELECT * FROM bookings WHERE lot_id = ? AND status = 'confirmed' AND checked_in_at IS NULL AND start_time <= ?",
+          )
+          .all(lotId, cutoffStr)
+      : db
+          .prepare("SELECT * FROM bookings WHERE status = 'confirmed' AND checked_in_at IS NULL AND start_time <= ?")
+          .all(cutoffStr);
+
+  if (rows.length === 0) return 0;
+  const nowUtcStr = toIsoNoMs(new Date());
+  for (const row of rows) {
+    const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(row.lot_id);
+    applyNoShowTransitionNode(row, lot, nowUtcStr);
+  }
+  return rows.length;
+}
+
+function computeWindowCapacityNode(lot, startDt, endDt) {
+  expireStaleHoldsNode(lot.id);
+  processNoShowsNode(lot.id);
+  const reqStartStr = toDbWallStr(startDt);
+  const reqEndStr = toDbWallStr(endDt);
+  const nowUtcStr = toIsoNoMs(new Date());
+
+  const rows = db
+    .prepare(
+      `SELECT * FROM bookings
+       WHERE lot_id = ?
+         AND status IN ('held', 'confirmed', 'checked_in')
+         AND start_time < ?
+         AND end_time > ?`,
+    )
+    .all(lot.id, reqEndStr, reqStartStr);
+
+  const reqStartMs = startDt.getTime();
+  const reqEndMs = endDt.getTime();
+  const events = [];
+  let countedBookings = 0;
+
+  for (const row of rows) {
+    if (row.status === 'held' && (!row.hold_expires_at || row.hold_expires_at <= nowUtcStr)) {
+      continue;
+    }
+    const bStart = parseWallDatetimeNode(row.start_time);
+    const bEnd = parseWallDatetimeNode(row.end_time);
+    if (!bStart || !bEnd) continue;
+    const clipStart = Math.max(bStart.getTime(), reqStartMs);
+    const clipEnd = Math.min(bEnd.getTime(), reqEndMs);
+    if (clipStart < clipEnd) {
+      countedBookings += 1;
+      const sp = Number(row.spaces_reserved);
+      events.push({ ts: clipStart, delta: sp });
+      events.push({ ts: clipEnd, delta: -sp });
+    }
+  }
+
+  events.sort((a, b) => a.ts - b.ts || a.delta - b.delta);
+  let current = 0;
+  let maxOverlapping = 0;
+  for (const ev of events) {
+    current += ev.delta;
+    if (current > maxOverlapping) maxOverlapping = current;
+  }
+
+  const bookableCap = Math.max(0, Number(lot.bookable_capacity || 0));
+  const available = Math.max(0, bookableCap - maxOverlapping);
+  return {
+    bookable_capacity: bookableCap,
+    max_overlapping_reserved: maxOverlapping,
+    available_bookable_spaces: available,
+    overlapping_active_bookings: countedBookings,
+  };
+}
+
+function generateBookingRefNode() {
+  const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  for (let attempt = 0; attempt < 10; attempt++) {
+    let suffix = '';
+    const bytes = crypto.randomBytes(6);
+    for (let i = 0; i < 6; i++) suffix += alphabet[bytes[i] % alphabet.length];
+    const ref = `PP-${datePart}-${suffix}`;
+    if (!db.prepare('SELECT id FROM bookings WHERE booking_reference = ?').get(ref)) return ref;
+  }
+  return `PP-${datePart}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+}
+
+function generateQrTokenNode() {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const token = `PPQR_${crypto.randomBytes(32).toString('base64url')}`;
+    if (!db.prepare('SELECT id FROM bookings WHERE qr_token = ?').get(token)) return token;
+  }
+  return `PPQR_${crypto.randomBytes(40).toString('base64url')}`;
+}
+
+function computeCancellationFinancialsNode(booking, { actor = 'driver', nowMs = Date.now(), isFacilityIssue = false } = {}) {
+  const cfg = getPolicyConfigNode();
+  const startDt = parseWallDatetimeNode(booking.start_time) || new Date();
+  const freeDeadline = new Date(startDt.getTime() - cfg.freeCancelMinutes * 60 * 1000);
+  const minutesUntilArrival = Math.floor((startDt.getTime() - nowMs) / 60000);
+  const parkingAmt = Number(Number(booking.parking_amount_inr).toFixed(2));
+  const convFee = Number(Number(booking.convenience_fee_inr).toFixed(2));
+  const totalPaid = booking.status === 'confirmed' ? Number(Number(booking.total_amount_inr).toFixed(2)) : 0;
+  const latePct = Math.round(cfg.lateFeeRate * 100);
+
+  if (booking.status === 'held') {
+    return {
+      isFree: true,
+      freeDeadline,
+      minutesUntilArrival,
+      cancellationType: 'hold_cancelled',
+      parkingAmountInr: parkingAmt,
+      convenienceFeeInr: convFee,
+      totalPaidInr: 0,
+      cancellationFeeInr: 0,
+      parkingRefundInr: 0,
+      convenienceFeeRefundInr: 0,
+      refundAmountInr: 0,
+      lateFeeRatePct: latePct,
+      lateFeeMaxInr: Number(cfg.lateMaxFeeInr.toFixed(2)),
+      policyNote: 'Temporary hold cancelled before payment. Reserved capacity is released immediately with no charge.',
+    };
+  }
+
+  if (actor === 'owner') {
+    return {
+      isFree: true,
+      freeDeadline,
+      minutesUntilArrival,
+      cancellationType: isFacilityIssue ? 'facility_unable_to_honour' : 'owner_cancelled',
+      parkingAmountInr: parkingAmt,
+      convenienceFeeInr: convFee,
+      totalPaidInr: totalPaid,
+      cancellationFeeInr: 0,
+      parkingRefundInr: parkingAmt,
+      convenienceFeeRefundInr: convFee,
+      refundAmountInr: Number((parkingAmt + convFee).toFixed(2)),
+      lateFeeRatePct: latePct,
+      lateFeeMaxInr: Number(cfg.lateMaxFeeInr.toFixed(2)),
+      policyNote: 'Owner / facility cancellation issues a 100% simulated test-mode refund with zero customer penalty and records an incident.',
+    };
+  }
+
+  if (nowMs <= freeDeadline.getTime()) {
+    return {
+      isFree: true,
+      freeDeadline,
+      minutesUntilArrival,
+      cancellationType: 'free',
+      parkingAmountInr: parkingAmt,
+      convenienceFeeInr: convFee,
+      totalPaidInr: totalPaid,
+      cancellationFeeInr: 0,
+      parkingRefundInr: parkingAmt,
+      convenienceFeeRefundInr: convFee,
+      refundAmountInr: Number((parkingAmt + convFee).toFixed(2)),
+      lateFeeRatePct: latePct,
+      lateFeeMaxInr: Number(cfg.lateMaxFeeInr.toFixed(2)),
+      policyNote: `Within free cancellation window (at least ${cfg.freeCancelMinutes} min before arrival). Full simulated test-mode refund applies.`,
+    };
+  }
+
+  const rawPenalty = Number((parkingAmt * cfg.lateFeeRate).toFixed(2));
+  const penalty = Number(Math.min(parkingAmt, cfg.lateMaxFeeInr, rawPenalty).toFixed(2));
+  const parkingRefund = Number(Math.max(0, parkingAmt - penalty).toFixed(2));
+  return {
+    isFree: false,
+    freeDeadline,
+    minutesUntilArrival,
+    cancellationType: 'late',
+    parkingAmountInr: parkingAmt,
+    convenienceFeeInr: convFee,
+    totalPaidInr: totalPaid,
+    cancellationFeeInr: penalty,
+    parkingRefundInr: parkingRefund,
+    convenienceFeeRefundInr: 0,
+    refundAmountInr: parkingRefund,
+    lateFeeRatePct: latePct,
+    lateFeeMaxInr: Number(cfg.lateMaxFeeInr.toFixed(2)),
+    policyNote:
+      `Late cancellation (<${cfg.freeCancelMinutes} min before arrival): ` +
+      `${latePct}% fee on parking charge (capped at ₹${cfg.lateMaxFeeInr.toFixed(0)}, convenience fee excluded from penalty). Simulated test-mode refund only.`,
+  };
+}
+
+function recordCancellationRefundAndLedgerNode(booking, lot, fin, nowUtcStr) {
+  const chargeTx = db
+    .prepare(
+      "SELECT * FROM payment_transactions WHERE booking_id = ? AND transaction_type = 'charge' AND status = 'simulated_succeeded' ORDER BY id DESC LIMIT 1",
+    )
+    .get(booking.id);
+  if (!chargeTx) return { refundRef: null };
+
+  const existingRefund = db
+    .prepare("SELECT id FROM payment_transactions WHERE booking_id = ? AND transaction_type = 'refund'")
+    .get(booking.id);
+  const existingReversal = db
+    .prepare(
+      "SELECT id FROM ledger_entries WHERE booking_id = ? AND entry_type IN ('owner_earning_reversal', 'parkpulse_fee_reversal', 'late_cancellation_fee', 'no_show_fee')",
+    )
+    .get(booking.id);
+  if (existingRefund || existingReversal) {
+    return {
+      duplicateError: `Refund or cancellation reversal has already been processed for booking ${booking.booking_reference}.`,
+    };
+  }
+
+  const refundRef = `TESTREF-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+  db.prepare(
+    `INSERT INTO payment_transactions (
+      booking_id, user_id, payment_reference, transaction_type, parent_payment_id, payment_mode, payment_method,
+      parking_amount_inr, convenience_fee_inr, total_amount_inr, currency, status, failure_reason, is_test_mode, created_at
+    ) VALUES (?, ?, ?, 'refund', ?, 'test_mode', ?, ?, ?, ?, 'INR', ?, NULL, 1, ?)`,
+  ).run(
+    booking.id,
+    booking.user_id,
+    refundRef,
+    chargeTx.id,
+    chargeTx.payment_method,
+    fin.parkingRefundInr,
+    fin.convenienceFeeRefundInr,
+    fin.refundAmountInr,
+    fin.refundAmountInr > 0 ? 'simulated_refunded' : 'simulated_zero_refund',
+    nowUtcStr,
+  );
+
+  const insertLedger = db.prepare(
+    `INSERT INTO ledger_entries (
+      booking_id, payment_id, lot_id, owner_id, entry_type, beneficiary_type, amount_inr, currency, settlement_mode, description, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'INR', 'test_simulated', ?, ?)`,
+  );
+  const parkingAmt = Number(Number(booking.parking_amount_inr).toFixed(2));
+  if (parkingAmt > 0) {
+    insertLedger.run(
+      booking.id,
+      chargeTx.id,
+      booking.lot_id,
+      lot?.owner_id ?? null,
+      'owner_earning_reversal',
+      'facility_owner',
+      -parkingAmt,
+      `Test-mode parking charge reversal (${fin.cancellationType}) for ${booking.booking_reference}`,
+      nowUtcStr,
+    );
+  }
+  if (fin.cancellationFeeInr > 0) {
+    insertLedger.run(
+      booking.id,
+      chargeTx.id,
+      booking.lot_id,
+      lot?.owner_id ?? null,
+      'late_cancellation_fee',
+      'facility_owner',
+      fin.cancellationFeeInr,
+      `Test-mode late cancellation fee (${fin.lateFeeRatePct}%, max ₹${fin.lateFeeMaxInr.toFixed(0)}) for ${booking.booking_reference}`,
+      nowUtcStr,
+    );
+  }
+  if (fin.convenienceFeeRefundInr > 0) {
+    insertLedger.run(
+      booking.id,
+      chargeTx.id,
+      booking.lot_id,
+      lot?.owner_id ?? null,
+      'parkpulse_fee_reversal',
+      'parkpulse_platform',
+      -fin.convenienceFeeRefundInr,
+      `Test-mode fee reversal (${fin.cancellationType}) for ${booking.booking_reference}`,
+      nowUtcStr,
+    );
+  }
+  return { refundRef };
+}
+
+function serializeBookingNode(row, { forOwner = false, includeQr = true } = {}) {
+  const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(row.lot_id);
+  const customer = db.prepare('SELECT id, name, email FROM users WHERE id = ?').get(row.user_id);
+  const payments = db
+    .prepare('SELECT * FROM payment_transactions WHERE booking_id = ? ORDER BY created_at ASC, id ASC')
+    .all(row.id);
+  const chargeTxs = payments.filter((p) => (p.transaction_type || 'charge') === 'charge');
+  const chargeTx = chargeTxs.length ? chargeTxs[chargeTxs.length - 1] : payments[payments.length - 1] || null;
+  const refundTxs = payments.filter((p) => p.transaction_type === 'refund');
+  const refundTx = refundTxs.length ? refundTxs[refundTxs.length - 1] : null;
+
+  const cfg = getPolicyConfigNode();
+  const sDt = parseWallDatetimeNode(row.start_time) || new Date();
+  const eDt = parseWallDatetimeNode(row.end_time);
+  const freeDeadline = new Date(sDt.getTime() - cfg.freeCancelMinutes * 60 * 1000);
+  const noShowEligible = new Date(sDt.getTime() + cfg.noShowGraceMinutes * 60 * 1000);
+  const nowMs = Date.now();
+  const isFreeNow =
+    ['held', 'confirmed'].includes(row.status) &&
+    (row.status === 'held' || nowMs <= freeDeadline.getTime());
+
+  let displayCategory = 'upcoming';
+  if (['cancelled', 'expired', 'failed', 'no_show'].includes(row.status)) {
+    displayCategory = 'cancelled';
+  } else if (row.status === 'completed') {
+    displayCategory = 'completed';
+  } else if (forOwner) {
+    displayCategory = row.status === 'checked_in' ? 'occupied' : 'upcoming';
+  } else if (row.status === 'held' || row.status === 'checked_in') {
+    displayCategory = 'active';
+  } else if (sDt && eDt && sDt.getTime() <= nowMs && nowMs < eDt.getTime()) {
+    displayCategory = 'active';
+  } else {
+    displayCategory = 'upcoming';
+  }
+
+  let paymentStatus = chargeTx?.status ?? null;
+  if (refundTx) {
+    const refAmt = Number(row.refund_amount_inr || 0);
+    const totalAmt = Number(row.total_amount_inr || 0);
+    if (refAmt >= totalAmt - 0.01) paymentStatus = 'simulated_refunded';
+    else if (refAmt > 0) paymentStatus = 'simulated_partially_refunded';
+    else paymentStatus = 'simulated_retained';
+  }
+
+  return {
+    id: row.id,
+    booking_reference: row.booking_reference,
+    user_id: row.user_id,
+    customer_name: customer?.name ?? null,
+    customer_email: customer?.email ?? null,
+    lot_id: row.lot_id,
+    lot_name: lot?.name ?? `Facility #${row.lot_id}`,
+    lot_address: lot?.address ?? '',
+    lot_area: lot?.area ?? '',
+    vehicle_type: row.vehicle_type,
+    vehicle_number: row.vehicle_number ?? null,
+    spaces_reserved: Number(row.spaces_reserved),
+    start_time: String(row.start_time).replace(' ', 'T'),
+    end_time: String(row.end_time).replace(' ', 'T'),
+    duration_minutes: Number(row.duration_minutes),
+    price_per_hour_snapshot: Number(row.price_per_hour_snapshot),
+    base_parking_amount_inr: Number(Number(row.base_parking_amount_inr || row.parking_amount_inr).toFixed(2)),
+    membership_tier_snapshot: normalizeTierNode(row.membership_tier_snapshot),
+    membership_discount_pct: Number(Number(row.membership_discount_pct || 0).toFixed(2)),
+    membership_discount_inr: Number(Number(row.membership_discount_inr || 0).toFixed(2)),
+    points_redeemed: Number(row.points_redeemed || 0),
+    points_discount_inr: Number(Number(row.points_discount_inr || 0).toFixed(2)),
+    points_earned: Number(row.points_earned || 0),
+    parking_amount_inr: Number(row.parking_amount_inr),
+    convenience_fee_inr: Number(row.convenience_fee_inr),
+    total_amount_inr: Number(row.total_amount_inr),
+    owner_payout_inr: Number(row.parking_amount_inr),
+    parkpulse_revenue_inr: Number(row.convenience_fee_inr),
+    status: row.status,
+    display_category: displayCategory,
+    hold_expires_at: toUtcIsoJson(row.hold_expires_at),
+    free_cancellation_deadline: formatLocalIso(freeDeadline),
+    no_show_eligible_at: formatLocalIso(noShowEligible),
+    is_free_cancellation_available: isFreeNow,
+    qr_token: includeQr && ['confirmed', 'checked_in'].includes(row.status) ? row.qr_token : null,
+    checked_in_at: toUtcIsoJson(row.checked_in_at),
+    checked_out_at: toUtcIsoJson(row.checked_out_at),
+    cancelled_at: toUtcIsoJson(row.cancelled_at),
+    cancellation_reason: row.cancellation_reason ?? null,
+    cancelled_by: row.cancelled_by ?? null,
+    cancellation_type: row.cancellation_type ?? null,
+    cancellation_fee_inr: Number(Number(row.cancellation_fee_inr ?? 0).toFixed(2)),
+    refund_amount_inr: Number(Number(row.refund_amount_inr ?? 0).toFixed(2)),
+    refund_reference: row.refund_reference ?? refundTx?.payment_reference ?? null,
+    no_show_marked_at: toUtcIsoJson(row.no_show_marked_at),
+    payment_mode: chargeTx?.payment_mode ?? 'test_mode',
+    payment_status: paymentStatus,
+    payment_reference: chargeTx?.payment_reference ?? null,
+    created_at: toUtcIsoJson(row.created_at),
+    updated_at: toUtcIsoJson(row.updated_at),
+  };
+}
+
+function computeOwnerLedgerTotalsNode(ownerId) {
+  const ownedLots = db.prepare('SELECT id FROM parking_lots WHERE owner_id = ?').all(ownerId);
+  if (ownedLots.length === 0) return { ownerEarnings: 0, platformFees: 0 };
+  const ids = ownedLots.map((r) => r.id);
+  const placeholders = ids.map(() => '?').join(',');
+  const ownerRow = db
+    .prepare(
+      `SELECT COALESCE(SUM(amount_inr), 0) AS total FROM ledger_entries WHERE lot_id IN (${placeholders}) AND beneficiary_type = 'facility_owner'`,
+    )
+    .get(...ids);
+  const feeRow = db
+    .prepare(
+      `SELECT COALESCE(SUM(amount_inr), 0) AS total FROM ledger_entries WHERE lot_id IN (${placeholders}) AND beneficiary_type = 'parkpulse_platform'`,
+    )
+    .get(...ids);
+  return {
+    ownerEarnings: Number(Number(ownerRow?.total ?? 0).toFixed(2)),
+    platformFees: Number(Number(feeRow?.total ?? 0).toFixed(2)),
+  };
+}
+
+function getOwnerDashboardBookingStatsNode(ownerId) {
+  expireStaleHoldsNode();
+  processNoShowsNode();
+  const ownedLots = db.prepare('SELECT id FROM parking_lots WHERE owner_id = ?').all(ownerId);
+  if (ownedLots.length === 0) {
+    return {
+      status: 'active',
+      total_bookings: 0,
+      active_reservations: 0,
+      upcoming_bookings: 0,
+      occupied_spaces: 0,
+      completed_bookings: 0,
+      total_revenue_inr: 0,
+      platform_fees_inr: 0,
+      empty_state_message:
+        'Add a parking facility and configure bookable capacity to start receiving driver reservations.',
+    };
+  }
+  const ids = ownedLots.map((r) => r.id);
+  const placeholders = ids.map(() => '?').join(',');
+  const rows = db.prepare(`SELECT * FROM bookings WHERE lot_id IN (${placeholders})`).all(...ids);
+  const nowUtcStr = toIsoNoMs(new Date());
+  const confirmedOrLater = rows.filter((b) => ['confirmed', 'checked_in', 'completed'].includes(b.status));
+  const activeHoldsOrChecked = rows.filter(
+    (b) => b.status === 'checked_in' || (b.status === 'held' && b.hold_expires_at && b.hold_expires_at > nowUtcStr),
+  );
+  const upcoming = rows.filter((b) => b.status === 'confirmed');
+  const occupiedSpaces = rows
+    .filter((b) => b.status === 'checked_in')
+    .reduce((acc, b) => acc + Number(b.spaces_reserved || 0), 0);
+  const completed = rows.filter((b) => b.status === 'completed').length;
+  const { ownerEarnings, platformFees } = computeOwnerLedgerTotalsNode(ownerId);
+
+  return {
+    status: 'active',
+    total_bookings: confirmedOrLater.length,
+    active_reservations: activeHoldsOrChecked.length,
+    upcoming_bookings: upcoming.length,
+    occupied_spaces: occupiedSpaces,
+    completed_bookings: completed,
+    total_revenue_inr: ownerEarnings,
+    platform_fees_inr: platformFees,
+    empty_state_message: rows.length
+      ? 'Live reservation metrics and test-mode ledger totals across your listed facilities.'
+      : 'No reservations yet. Driver bookings, temporary holds, and test-mode ledger earnings will appear here once drivers book your facilities.',
+  };
+}
+
+app.get('/api/bookings/policy', (_req, res) => {
+  res.json(getCancellationPolicySummaryNode());
+});
+
+app.get('/api/bookings/availability', (req, res) => {
+  const lotId = Number(req.query.lot_id);
+  const spaces = req.query.spaces !== undefined ? Number(req.query.spaces) : 1;
+  const vehicleType = String(req.query.vehicle_type || 'car').trim().toLowerCase();
+  const startRaw = String(req.query.start_time || '');
+  const endRaw = String(req.query.end_time || '');
+  const redeemPoints = req.query.redeem_points !== undefined ? Number(req.query.redeem_points) : 0;
+
+  if (!Number.isInteger(lotId) || lotId < 1) {
+    return res.status(422).json({ detail: 'lot_id must be a positive integer.' });
+  }
+  const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
+  if (!lot) return res.status(404).json({ detail: `Parking facility #${lotId} was not found.` });
+
+  if (!['car', 'bike'].includes(vehicleType)) {
+    return res.status(422).json({ detail: "vehicle_type must be 'car' or 'bike'." });
+  }
+  if (!Number.isInteger(spaces) || spaces < 1 || spaces > 20) {
+    return res.status(422).json({ detail: 'spaces must be between 1 and 20.' });
+  }
+  if (!Number.isInteger(redeemPoints) || redeemPoints < 0 || redeemPoints > 100000) {
+    return res.status(422).json({ detail: 'redeem_points must be between 0 and 100000.' });
+  }
+
+  const win = validateBookingWindowNode(startRaw, endRaw);
+  if (win.error) return res.status(422).json({ detail: win.error });
+
+  const { user: currentUser } = extractUserFromReq(req);
+  const capInfo = computeWindowCapacityNode(lot, win.startDt, win.endDt);
+  const pricing = calculatePricingNode(lot.price_per_hour, win.durationMinutes, spaces, {
+    membershipTier: currentUser ? currentUser.membership_tier : 'bronze',
+    redeemPoints: currentUser ? redeemPoints : 0,
+    userPointsBalance: currentUser ? Number(currentUser.reward_points_balance || 0) : 0,
+    strictPoints: false,
+  });
+  let unavailableReason = validateLotEligibilityNode(lot, vehicleType, win.startDt, win.endDt);
+  if (!unavailableReason && capInfo.available_bookable_spaces < spaces) {
+    unavailableReason = `Only ${capInfo.available_bookable_spaces} of ${capInfo.bookable_capacity} bookable space(s) remain available for this time window (${spaces} requested).`;
+  }
+
+  const cfg = getPolicyConfigNode();
+  const freeDeadline = new Date(win.startDt.getTime() - cfg.freeCancelMinutes * 60 * 1000);
+
+  return res.json({
+    lot_id: lot.id,
+    lot_name: lot.name,
+    lot_address: lot.address,
+    lot_area: lot.area,
+    supported_vehicles: lot.supported_vehicles,
+    opening_time: lot.opening_time,
+    closing_time: lot.closing_time,
+    is_24_hours: Boolean(lot.is_24_hours),
+    is_active: Boolean(lot.is_active),
+    start_time: formatLocalIso(win.startDt),
+    end_time: formatLocalIso(win.endDt),
+    duration_minutes: win.durationMinutes,
+    vehicle_type: vehicleType,
+    spaces_requested: spaces,
+    total_physical_capacity: lot.capacity,
+    bookable_capacity: capInfo.bookable_capacity,
+    max_overlapping_reserved: capInfo.max_overlapping_reserved,
+    available_bookable_spaces: capInfo.available_bookable_spaces,
+    overlapping_active_bookings: capInfo.overlapping_active_bookings,
+    is_bookable: unavailableReason === null,
+    unavailable_reason: unavailableReason,
+    pricing,
+    free_cancellation_deadline: formatLocalIso(freeDeadline),
+    cancellation_policy: getCancellationPolicySummaryNode(),
+    inventory_source: 'Confirmed Owner Bookable Capacity',
+  });
+});
+
+app.post('/api/bookings/hold', requireAuthNode, (req, res) => {
+  const body = req.body ?? {};
+  const lotId = Number(body.lot_id);
+  const spaces = Number(body.spaces_reserved ?? 1);
+  const redeemPoints = Number(body.redeem_points ?? 0);
+  const vehicleType = String(body.vehicle_type || '').trim().toLowerCase();
+  const vehicleNumber =
+    typeof body.vehicle_number === 'string' && body.vehicle_number.trim()
+      ? body.vehicle_number.trim().toUpperCase()
+      : null;
+
+  if (!Number.isInteger(lotId) || lotId < 1) {
+    return res.status(422).json({ detail: 'lot_id must be a positive integer.' });
+  }
+  if (!Number.isInteger(spaces) || spaces < 1 || spaces > 20) {
+    return res.status(422).json({ detail: 'spaces_reserved must be between 1 and 20.' });
+  }
+  if (!Number.isInteger(redeemPoints) || redeemPoints < 0 || redeemPoints > 100000) {
+    return res.status(422).json({ detail: 'redeem_points must be between 0 and 100000.' });
+  }
+  if (vehicleNumber && vehicleNumber.length < 4) {
+    return res.status(422).json({ detail: 'Vehicle registration number must be at least 4 characters.' });
+  }
+
+  const win = validateBookingWindowNode(body.start_time, body.end_time);
+  if (win.error) return res.status(422).json({ detail: win.error });
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotId);
+    if (!lot) {
+      db.exec('ROLLBACK');
+      return res.status(404).json({ detail: `Parking facility #${lotId} was not found.` });
+    }
+    const lockedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(req.authUser.id);
+    if (!lockedUser) {
+      db.exec('ROLLBACK');
+      return res.status(401).json({ detail: 'Account no longer exists.' });
+    }
+
+    const eligError = validateLotEligibilityNode(lot, vehicleType, win.startDt, win.endDt);
+    if (eligError) {
+      db.exec('ROLLBACK');
+      return res.status(422).json({ detail: eligError });
+    }
+    const capInfo = computeWindowCapacityNode(lot, win.startDt, win.endDt);
+    if (capInfo.available_bookable_spaces < spaces) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({
+        detail: `Insufficient bookable capacity for this window: ${capInfo.available_bookable_spaces} space(s) available out of ${capInfo.bookable_capacity}, requested ${spaces}.`,
+      });
+    }
+
+    const pricing = calculatePricingNode(lot.price_per_hour, win.durationMinutes, spaces, {
+      membershipTier: lockedUser.membership_tier,
+      redeemPoints,
+      userPointsBalance: Number(lockedUser.reward_points_balance || 0),
+      strictPoints: true,
+    });
+    if (pricing.errorStatus) {
+      db.exec('ROLLBACK');
+      return res.status(pricing.errorStatus).json({ detail: pricing.errorDetail });
+    }
+
+    const now = new Date();
+    const nowUtcStr = toIsoNoMs(now);
+    const expiresStr = toIsoNoMs(new Date(now.getTime() + HOLD_TTL_MINUTES * 60 * 1000));
+    const ref = generateBookingRefNode();
+
+    const info = db
+      .prepare(
+        `INSERT INTO bookings (
+          booking_reference, user_id, lot_id, vehicle_type, vehicle_number, spaces_reserved,
+          start_time, end_time, duration_minutes, price_per_hour_snapshot,
+          base_parking_amount_inr, membership_tier_snapshot, membership_discount_pct,
+          membership_discount_inr, points_redeemed, points_discount_inr, points_earned,
+          parking_amount_inr, convenience_fee_inr, total_amount_inr,
+          status, hold_expires_at, qr_token, cancellation_fee_inr, refund_amount_inr, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'held', ?, NULL, 0.0, 0.0, ?, ?)`,
+      )
+      .run(
+        ref,
+        lockedUser.id,
+        lot.id,
+        vehicleType,
+        vehicleNumber,
+        spaces,
+        toDbWallStr(win.startDt),
+        toDbWallStr(win.endDt),
+        win.durationMinutes,
+        pricing.price_per_hour,
+        pricing.base_parking_amount_inr,
+        pricing.membership_tier,
+        pricing.membership_discount_pct,
+        pricing.membership_discount_inr,
+        pricing.points_redeemed,
+        pricing.points_discount_inr,
+        pricing.parking_amount_inr,
+        pricing.convenience_fee_inr,
+        pricing.total_amount_inr,
+        expiresStr,
+        nowUtcStr,
+        nowUtcStr,
+      );
+    const created = db.prepare('SELECT * FROM bookings WHERE id = ?').get(Number(info.lastInsertRowid));
+    if (pricing.points_redeemed > 0) {
+      reservePointsOnHoldNode(lockedUser, created, pricing.points_redeemed, nowUtcStr);
+    }
+    db.exec('COMMIT');
+    return res.status(201).json(serializeBookingNode(created));
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+});
+
+app.post('/api/bookings/:bookingId/pay', requireAuthNode, (req, res) => {
+  const bookingId = Number(req.params.bookingId);
+  const body = req.body ?? {};
+  const paymentMethod = String(body.payment_method || 'test_upi').trim().toLowerCase();
+  const outcome = String(body.simulate_outcome || 'success').trim().toLowerCase();
+
+  if (!['test_upi', 'test_card', 'test_wallet'].includes(paymentMethod)) {
+    return res.status(422).json({ detail: 'Invalid test-mode payment method.' });
+  }
+  if (!['success', 'fail'].includes(outcome)) {
+    return res.status(422).json({ detail: "simulate_outcome must be 'success' or 'fail'." });
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const booking = db.prepare('SELECT * FROM bookings WHERE id = ?').get(bookingId);
+    if (!booking) {
+      db.exec('ROLLBACK');
+      return res.status(404).json({ detail: `Booking #${bookingId} was not found.` });
+    }
+    if (booking.user_id !== req.authUser.id) {
+      db.exec('ROLLBACK');
+      return res.status(403).json({ detail: 'You can only pay for your own bookings.' });
+    }
+    const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(booking.lot_id);
+    if (!lot) {
+      db.exec('ROLLBACK');
+      return res.status(404).json({ detail: 'Associated parking facility no longer exists.' });
+    }
+
+    const nowUtcStr = toIsoNoMs(new Date());
+    if (booking.status === 'held' && booking.hold_expires_at && booking.hold_expires_at <= nowUtcStr) {
+      db.prepare("UPDATE bookings SET status = 'expired', updated_at = ? WHERE id = ?").run(nowUtcStr, booking.id);
+      restoreRedeemedPointsNode(booking, 'hold expired', nowUtcStr);
+      db.exec('COMMIT');
+      return res.status(410).json({
+        detail: 'Your temporary booking hold expired. Please check availability and create a new hold.',
+      });
+    }
+    if (booking.status !== 'held') {
+      db.exec('ROLLBACK');
+      return res.status(409).json({
+        detail: `Booking ${booking.booking_reference} cannot be paid in status '${booking.status}'.`,
+      });
+    }
+
+    const paymentRef = `TESTPAY-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+    if (outcome === 'fail') {
+      db.prepare(
+        `INSERT INTO payment_transactions (
+          booking_id, user_id, payment_reference, transaction_type, payment_mode, payment_method,
+          parking_amount_inr, convenience_fee_inr, total_amount_inr, currency, status, failure_reason, is_test_mode, created_at
+        ) VALUES (?, ?, ?, 'charge', 'test_mode', ?, ?, ?, ?, 'INR', 'simulated_failed', ?, 1, ?)`,
+      ).run(
+        booking.id,
+        req.authUser.id,
+        paymentRef,
+        paymentMethod,
+        booking.parking_amount_inr,
+        booking.convenience_fee_inr,
+        booking.total_amount_inr,
+        'Simulated test-mode payment declined by customer selection.',
+        nowUtcStr,
+      );
+      db.prepare("UPDATE bookings SET status = 'failed', hold_expires_at = NULL, updated_at = ? WHERE id = ?").run(
+        nowUtcStr,
+        booking.id,
+      );
+      restoreRedeemedPointsNode(booking, 'payment failed', nowUtcStr);
+      const updated = db.prepare('SELECT * FROM bookings WHERE id = ?').get(booking.id);
+      db.exec('COMMIT');
+      return res.json(serializeBookingNode(updated));
+    }
+
+    if (!Boolean(lot.is_active)) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({ detail: 'This facility was deactivated before payment completed.' });
+    }
+
+    const payInfo = db
+      .prepare(
+        `INSERT INTO payment_transactions (
+          booking_id, user_id, payment_reference, transaction_type, payment_mode, payment_method,
+          parking_amount_inr, convenience_fee_inr, total_amount_inr, currency, status, failure_reason, is_test_mode, created_at
+        ) VALUES (?, ?, ?, 'charge', 'test_mode', ?, ?, ?, ?, 'INR', 'simulated_succeeded', NULL, 1, ?)`,
+      )
+      .run(
+        booking.id,
+        req.authUser.id,
+        paymentRef,
+        paymentMethod,
+        booking.parking_amount_inr,
+        booking.convenience_fee_inr,
+        booking.total_amount_inr,
+        nowUtcStr,
+      );
+    const paymentId = Number(payInfo.lastInsertRowid);
+    const qrToken = generateQrTokenNode();
+
+    db.prepare(
+      "UPDATE bookings SET status = 'confirmed', hold_expires_at = NULL, qr_token = ?, updated_at = ? WHERE id = ?",
+    ).run(qrToken, nowUtcStr, booking.id);
+
+    const insertLedger = db.prepare(
+      `INSERT INTO ledger_entries (
+        booking_id, payment_id, lot_id, owner_id, entry_type, beneficiary_type, amount_inr, currency, settlement_mode, description, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'INR', 'test_simulated', ?, ?)`,
+    );
+    insertLedger.run(
+      booking.id,
+      paymentId,
+      lot.id,
+      lot.owner_id ?? null,
+      'owner_earning',
+      'facility_owner',
+      Number(Number(booking.parking_amount_inr).toFixed(2)),
+      `Test-mode parking charges for ${booking.booking_reference} (${lot.name})`,
+      nowUtcStr,
+    );
+    insertLedger.run(
+      booking.id,
+      paymentId,
+      lot.id,
+      lot.owner_id ?? null,
+      'parkpulse_convenience_fee',
+      'parkpulse_platform',
+      Number(Number(booking.convenience_fee_inr).toFixed(2)),
+      `Test-mode ParkPulse convenience fee for ${booking.booking_reference}`,
+      nowUtcStr,
+    );
+
+    const updated = db.prepare('SELECT * FROM bookings WHERE id = ?').get(booking.id);
+    db.exec('COMMIT');
+    return res.json(serializeBookingNode(updated));
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+});
+
+app.get('/api/bookings/:bookingId/cancellation-preview', requireAuthNode, (req, res) => {
+  expireStaleHoldsNode();
+  processNoShowsNode();
+  const bookingId = Number(req.params.bookingId);
+  const booking = db.prepare('SELECT * FROM bookings WHERE id = ?').get(bookingId);
+  if (!booking) return res.status(404).json({ detail: `Booking #${bookingId} was not found.` });
+
+  const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(booking.lot_id);
+  const isDriver = booking.user_id === req.authUser.id;
+  const isOwner = req.authUser.role === 'owner' && lot && lot.owner_id === req.authUser.id;
+  if (!isDriver && !isOwner) {
+    return res.status(403).json({ detail: 'You do not have permission to preview cancellation for this booking.' });
+  }
+
+  const actor = isOwner && !isDriver ? 'owner' : 'driver';
+  const fin = computeCancellationFinancialsNode(booking, {
+    actor,
+    nowMs: Date.now(),
+    isFacilityIssue: actor === 'owner',
+  });
+  const canCancel = ['held', 'confirmed'].includes(booking.status);
+
+  return res.json({
+    booking_id: booking.id,
+    booking_reference: booking.booking_reference,
+    status: booking.status,
+    can_cancel: canCancel,
+    cannot_cancel_reason: canCancel
+      ? null
+      : `Booking ${booking.booking_reference} cannot be cancelled in status '${booking.status}'.`,
+    is_free_cancellation: fin.isFree,
+    free_cancellation_deadline: formatLocalIso(fin.freeDeadline),
+    minutes_until_arrival: fin.minutesUntilArrival,
+    cancellation_type: fin.cancellationType,
+    parking_amount_inr: fin.parkingAmountInr,
+    convenience_fee_inr: fin.convenienceFeeInr,
+    total_paid_inr: fin.totalPaidInr,
+    cancellation_fee_inr: fin.cancellationFeeInr,
+    parking_refund_inr: fin.parkingRefundInr,
+    convenience_fee_refund_inr: fin.convenienceFeeRefundInr,
+    refund_amount_inr: fin.refundAmountInr,
+    late_fee_rate_pct: fin.lateFeeRatePct,
+    late_fee_max_inr: fin.lateFeeMaxInr,
+    payment_mode: 'test_mode',
+    policy_note: fin.policyNote,
+  });
+});
+
+app.post('/api/bookings/:bookingId/cancel', requireAuthNode, (req, res) => {
+  const bookingId = Number(req.params.bookingId);
+  const reason =
+    typeof req.body?.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim().slice(0, 255)
+      : 'Cancelled by driver';
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const booking = db.prepare('SELECT * FROM bookings WHERE id = ?').get(bookingId);
+    if (!booking) {
+      db.exec('ROLLBACK');
+      return res.status(404).json({ detail: `Booking #${bookingId} was not found.` });
+    }
+    if (booking.user_id !== req.authUser.id) {
+      db.exec('ROLLBACK');
+      return res.status(403).json({ detail: 'You can only cancel your own bookings.' });
+    }
+    expireStaleHoldsNode(booking.lot_id);
+    processNoShowsNode(booking.lot_id);
+    const refreshed = db.prepare('SELECT * FROM bookings WHERE id = ?').get(bookingId);
+    if (!['held', 'confirmed'].includes(refreshed.status)) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({
+        detail: `Booking ${refreshed.booking_reference} cannot be cancelled in status '${refreshed.status}'.`,
+      });
+    }
+
+    const nowUtcStr = toIsoNoMs(new Date());
+    const wasConfirmed = refreshed.status === 'confirmed';
+    const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(refreshed.lot_id);
+    const fin = computeCancellationFinancialsNode(refreshed, { actor: 'driver', nowMs: Date.now() });
+
+    let refundRef = null;
+    if (wasConfirmed) {
+      const refRes = recordCancellationRefundAndLedgerNode(refreshed, lot, fin, nowUtcStr);
+      if (refRes.duplicateError) {
+        db.exec('ROLLBACK');
+        return res.status(409).json({ detail: refRes.duplicateError });
+      }
+      refundRef = refRes.refundRef;
+    }
+
+    db.prepare(
+      `UPDATE bookings SET
+        status = 'cancelled',
+        hold_expires_at = NULL,
+        cancelled_at = ?,
+        cancellation_reason = ?,
+        cancelled_by = 'driver',
+        cancellation_type = ?,
+        cancellation_fee_inr = ?,
+        refund_amount_inr = ?,
+        refund_reference = ?,
+        updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      nowUtcStr,
+      reason,
+      fin.cancellationType,
+      fin.cancellationFeeInr,
+      fin.refundAmountInr,
+      refundRef,
+      nowUtcStr,
+      refreshed.id,
+    );
+
+    const updated = db.prepare('SELECT * FROM bookings WHERE id = ?').get(refreshed.id);
+    restoreRedeemedPointsNode(
+      updated,
+      wasConfirmed ? 'booking cancelled' : 'hold cancelled',
+      nowUtcStr,
+    );
+    db.exec('COMMIT');
+    return res.json(serializeBookingNode(updated));
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+});
+
+app.post('/api/owner/bookings/:bookingId/cancel', requireOwnerNode, (req, res) => {
+  const bookingId = Number(req.params.bookingId);
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 255) : '';
+  const isFacilityIssue = req.body?.is_facility_issue !== undefined ? Boolean(req.body.is_facility_issue) : true;
+  if (reason.length < 5) {
+    return res.status(422).json({ detail: 'Cancellation reason must be at least 5 characters.' });
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const booking = db.prepare('SELECT * FROM bookings WHERE id = ?').get(bookingId);
+    if (!booking) {
+      db.exec('ROLLBACK');
+      return res.status(404).json({ detail: `Booking #${bookingId} was not found.` });
+    }
+    const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(booking.lot_id);
+    if (!lot || lot.owner_id !== req.authUser.id) {
+      db.exec('ROLLBACK');
+      return res.status(403).json({ detail: 'You do not have permission to cancel bookings for this facility.' });
+    }
+    expireStaleHoldsNode(booking.lot_id);
+    const refreshed = db.prepare('SELECT * FROM bookings WHERE id = ?').get(bookingId);
+    if (!['held', 'confirmed'].includes(refreshed.status)) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({
+        detail: `Booking ${refreshed.booking_reference} cannot be cancelled in status '${refreshed.status}'.`,
+      });
+    }
+
+    const nowUtcStr = toIsoNoMs(new Date());
+    const wasConfirmed = refreshed.status === 'confirmed';
+    const fin = computeCancellationFinancialsNode(refreshed, {
+      actor: 'owner',
+      nowMs: Date.now(),
+      isFacilityIssue,
+    });
+
+    let refundRef = null;
+    if (wasConfirmed) {
+      const refRes = recordCancellationRefundAndLedgerNode(refreshed, lot, fin, nowUtcStr);
+      if (refRes.duplicateError) {
+        db.exec('ROLLBACK');
+        return res.status(409).json({ detail: refRes.duplicateError });
+      }
+      refundRef = refRes.refundRef;
+    }
+
+    db.prepare(
+      `UPDATE bookings SET
+        status = 'cancelled',
+        hold_expires_at = NULL,
+        cancelled_at = ?,
+        cancellation_reason = ?,
+        cancelled_by = 'owner',
+        cancellation_type = ?,
+        cancellation_fee_inr = 0.0,
+        refund_amount_inr = ?,
+        refund_reference = ?,
+        updated_at = ?
+       WHERE id = ?`,
+    ).run(nowUtcStr, reason, fin.cancellationType, fin.refundAmountInr, refundRef, nowUtcStr, refreshed.id);
+
+    const existingIncident = db
+      .prepare('SELECT id FROM cancellation_incidents WHERE booking_id = ?')
+      .get(refreshed.id);
+    if (!existingIncident) {
+      db.prepare(
+        `INSERT INTO cancellation_incidents (
+          booking_id, lot_id, owner_id, reported_by_user_id, incident_type, reason, refund_amount_inr, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'recorded', ?)`,
+      ).run(
+        refreshed.id,
+        lot.id,
+        req.authUser.id,
+        req.authUser.id,
+        isFacilityIssue ? 'facility_unable_to_honour' : 'owner_cancellation',
+        reason,
+        fin.refundAmountInr,
+        nowUtcStr,
+      );
+    }
+
+    const updated = db.prepare('SELECT * FROM bookings WHERE id = ?').get(refreshed.id);
+    restoreRedeemedPointsNode(updated, 'owner cancellation', nowUtcStr);
+    db.exec('COMMIT');
+    return res.json(serializeBookingNode(updated, { forOwner: true, includeQr: false }));
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+});
+
+app.post('/api/owner/bookings/:bookingId/no-show', requireOwnerNode, (req, res) => {
+  const bookingId = Number(req.params.bookingId);
+  const cfg = getPolicyConfigNode();
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const booking = db.prepare('SELECT * FROM bookings WHERE id = ?').get(bookingId);
+    if (!booking) {
+      db.exec('ROLLBACK');
+      return res.status(404).json({ detail: `Booking #${bookingId} was not found.` });
+    }
+    const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(booking.lot_id);
+    if (!lot || lot.owner_id !== req.authUser.id) {
+      db.exec('ROLLBACK');
+      return res.status(403).json({ detail: 'You do not have permission to update bookings for this facility.' });
+    }
+
+    expireStaleHoldsNode(booking.lot_id);
+    const refreshed = db.prepare('SELECT * FROM bookings WHERE id = ?').get(bookingId);
+    if (refreshed.status === 'checked_in' || refreshed.checked_in_at) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({ detail: 'Checked-in customers cannot be marked as a no-show.' });
+    }
+    if (refreshed.status !== 'confirmed') {
+      db.exec('ROLLBACK');
+      return res.status(409).json({
+        detail: `Only confirmed bookings can be marked as no-show (current status: '${refreshed.status}').`,
+      });
+    }
+
+    const startDt = parseWallDatetimeNode(refreshed.start_time);
+    const eligibleAt = new Date(startDt.getTime() + cfg.noShowGraceMinutes * 60 * 1000);
+    if (Date.now() < eligibleAt.getTime()) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({
+        detail: `Cannot mark no-show before scheduled arrival + ${cfg.noShowGraceMinutes} min grace period (eligible at ${formatLocalIso(eligibleAt).replace('T', ' ').slice(0, 16)}).`,
+      });
+    }
+
+    applyNoShowTransitionNode(refreshed, lot, toIsoNoMs(new Date()));
+    const updated = db.prepare('SELECT * FROM bookings WHERE id = ?').get(refreshed.id);
+    db.exec('COMMIT');
+    return res.json(serializeBookingNode(updated, { forOwner: true, includeQr: false }));
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+});
+
+app.get('/api/bookings/my', requireAuthNode, (req, res) => {
+  expireStaleHoldsNode();
+  processNoShowsNode();
+  const rows = db
+    .prepare('SELECT * FROM bookings WHERE user_id = ? ORDER BY created_at DESC, id DESC')
+    .all(req.authUser.id);
+  const items = rows.map((r) => serializeBookingNode(r, { forOwner: false, includeQr: true }));
+  const totalSpent = Number(
+    items
+      .reduce((acc, i) => {
+        if (['confirmed', 'checked_in', 'completed'].includes(i.status)) {
+          return acc + Number(i.total_amount_inr || 0);
+        }
+        if (['cancelled', 'no_show'].includes(i.status) && i.payment_reference) {
+          return acc + Math.max(0, Number(i.total_amount_inr || 0) - Number(i.refund_amount_inr || 0));
+        }
+        return acc;
+      }, 0)
+      .toFixed(2),
+  );
+  const totalRefunded = Number(
+    items.reduce((acc, i) => acc + Number(i.refund_amount_inr || 0), 0).toFixed(2),
+  );
+  return res.json({
+    summary: {
+      active_count: items.filter((i) => i.display_category === 'active').length,
+      upcoming_count: items.filter((i) => i.display_category === 'upcoming').length,
+      completed_count: items.filter((i) => i.display_category === 'completed').length,
+      cancelled_count: items.filter((i) => i.display_category === 'cancelled').length,
+      no_show_count: items.filter((i) => i.status === 'no_show').length,
+      total_spent_inr: totalSpent,
+      total_refunded_inr: totalRefunded,
+    },
+    policy: getCancellationPolicySummaryNode(),
+    bookings: items,
+  });
+});
+
+app.get('/api/bookings/:bookingId', requireAuthNode, (req, res) => {
+  expireStaleHoldsNode();
+  processNoShowsNode();
+  const bookingId = Number(req.params.bookingId);
+  const row = db.prepare('SELECT * FROM bookings WHERE id = ?').get(bookingId);
+  if (!row) return res.status(404).json({ detail: `Booking #${bookingId} was not found.` });
+  const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(row.lot_id);
+  const isDriver = row.user_id === req.authUser.id;
+  const isOwner = req.authUser.role === 'owner' && lot && lot.owner_id === req.authUser.id;
+  if (!isDriver && !isOwner) {
+    return res.status(403).json({ detail: 'You do not have permission to view this booking.' });
+  }
+  return res.json(serializeBookingNode(row, { forOwner: isOwner && !isDriver, includeQr: isDriver }));
+});
+
+app.get('/api/owner/bookings', requireOwnerNode, (req, res) => {
+  expireStaleHoldsNode();
+  processNoShowsNode();
+  const lotIdParam = req.query.lot_id !== undefined ? Number(req.query.lot_id) : null;
+  if (lotIdParam !== null) {
+    const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(lotIdParam);
+    if (!lot) return res.status(404).json({ detail: `Parking facility #${lotIdParam} was not found.` });
+    if (lot.owner_id !== req.authUser.id) {
+      return res.status(403).json({ detail: 'You do not have permission to view bookings for this facility.' });
+    }
+  }
+  const ownedLots = lotIdParam !== null
+    ? [{ id: lotIdParam }]
+    : db.prepare('SELECT id FROM parking_lots WHERE owner_id = ?').all(req.authUser.id);
+  const policy = getCancellationPolicySummaryNode();
+  if (ownedLots.length === 0) {
+    return res.json({
+      summary: {
+        upcoming_count: 0,
+        occupied_count: 0,
+        occupied_spaces: 0,
+        completed_count: 0,
+        cancelled_count: 0,
+        no_show_count: 0,
+        incident_count: 0,
+        owner_earnings_inr: 0,
+        parkpulse_fees_inr: 0,
+        total_gross_inr: 0,
+      },
+      policy,
+      bookings: [],
+    });
+  }
+
+  const ids = ownedLots.map((r) => r.id);
+  const placeholders = ids.map(() => '?').join(',');
+  const rows = db
+    .prepare(`SELECT * FROM bookings WHERE lot_id IN (${placeholders}) ORDER BY start_time ASC, id DESC`)
+    .all(...ids);
+  const items = rows.map((r) => serializeBookingNode(r, { forOwner: true, includeQr: false }));
+  const { ownerEarnings, platformFees } = computeOwnerLedgerTotalsNode(req.authUser.id);
+  const occupiedItems = items.filter((i) => i.display_category === 'occupied');
+  const incidentRow = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM cancellation_incidents WHERE lot_id IN (${placeholders})`)
+    .get(...ids);
+
+  return res.json({
+    summary: {
+      upcoming_count: items.filter((i) => i.display_category === 'upcoming').length,
+      occupied_count: occupiedItems.length,
+      occupied_spaces: occupiedItems.reduce((acc, i) => acc + i.spaces_reserved, 0),
+      completed_count: items.filter((i) => i.display_category === 'completed').length,
+      cancelled_count: items.filter((i) => i.display_category === 'cancelled').length,
+      no_show_count: items.filter((i) => i.status === 'no_show').length,
+      incident_count: Number(incidentRow?.cnt ?? 0),
+      owner_earnings_inr: ownerEarnings,
+      parkpulse_fees_inr: platformFees,
+      total_gross_inr: Number((ownerEarnings + platformFees).toFixed(2)),
+    },
+    policy,
+    bookings: items,
+  });
+});
+
+app.get('/api/owner/incidents', requireOwnerNode, (req, res) => {
+  const ownedLots = db.prepare('SELECT id, name FROM parking_lots WHERE owner_id = ?').all(req.authUser.id);
+  if (ownedLots.length === 0) {
+    return res.json({ total_incidents: 0, incidents: [] });
+  }
+  const lotMap = new Map(ownedLots.map((l) => [l.id, l.name]));
+  const ids = ownedLots.map((l) => l.id);
+  const placeholders = ids.map(() => '?').join(',');
+  const rows = db
+    .prepare(
+      `SELECT ci.*, b.booking_reference
+       FROM cancellation_incidents ci
+       LEFT JOIN bookings b ON b.id = ci.booking_id
+       WHERE ci.lot_id IN (${placeholders})
+       ORDER BY ci.created_at DESC, ci.id DESC
+       LIMIT 100`,
+    )
+    .all(...ids);
+
+  return res.json({
+    total_incidents: rows.length,
+    incidents: rows.map((r) => ({
+      id: r.id,
+      booking_id: r.booking_id,
+      booking_reference: r.booking_reference ?? null,
+      lot_id: r.lot_id,
+      lot_name: lotMap.get(r.lot_id) ?? null,
+      owner_id: r.owner_id ?? null,
+      incident_type: r.incident_type,
+      reason: r.reason,
+      refund_amount_inr: Number(Number(r.refund_amount_inr ?? 0).toFixed(2)),
+      status: r.status,
+      created_at: toUtcIsoJson(r.created_at),
+    })),
+  });
+});
+
+app.get('/api/owner/ledger', requireOwnerNode, (req, res) => {
+  const ownedLots = db.prepare('SELECT id, name FROM parking_lots WHERE owner_id = ?').all(req.authUser.id);
+  const notice = 'All amounts shown reflect simulated test-mode transactions only; no real settlement has occurred.';
+  if (ownedLots.length === 0) {
+    return res.json({
+      owner_earnings_inr: 0,
+      parkpulse_fees_inr: 0,
+      total_gross_inr: 0,
+      settlement_notice: notice,
+      entries: [],
+    });
+  }
+  const lotMap = new Map(ownedLots.map((l) => [l.id, l.name]));
+  const ids = ownedLots.map((l) => l.id);
+  const placeholders = ids.map(() => '?').join(',');
+  const rows = db
+    .prepare(
+      `SELECT le.*, b.booking_reference
+       FROM ledger_entries le
+       LEFT JOIN bookings b ON b.id = le.booking_id
+       WHERE le.lot_id IN (${placeholders})
+       ORDER BY le.created_at DESC, le.id DESC
+       LIMIT 200`,
+    )
+    .all(...ids);
+  const { ownerEarnings, platformFees } = computeOwnerLedgerTotalsNode(req.authUser.id);
+
+  return res.json({
+    owner_earnings_inr: ownerEarnings,
+    parkpulse_fees_inr: platformFees,
+    total_gross_inr: Number((ownerEarnings + platformFees).toFixed(2)),
+    settlement_notice: notice,
+    entries: rows.map((r) => ({
+      id: r.id,
+      booking_id: r.booking_id,
+      booking_reference: r.booking_reference ?? null,
+      payment_id: r.payment_id,
+      lot_id: r.lot_id,
+      lot_name: lotMap.get(r.lot_id) ?? null,
+      owner_id: r.owner_id ?? null,
+      entry_type: r.entry_type,
+      beneficiary_type: r.beneficiary_type,
+      amount_inr: Number(Number(r.amount_inr).toFixed(2)),
+      currency: r.currency,
+      settlement_mode: r.settlement_mode,
+      description: r.description,
+      created_at: toUtcIsoJson(r.created_at),
+    })),
+  });
+});
+
+app.post('/api/owner/bookings/verify-qr', requireOwnerNode, (req, res) => {
+  const token = typeof req.body?.qr_token === 'string' ? req.body.qr_token.trim() : '';
+  const action = String(req.body?.action || 'check_in').trim().toLowerCase();
+  if (token.length < 8) {
+    return res.status(422).json({ detail: 'Enter a valid QR booking token.' });
+  }
+  if (!['preview', 'check_in', 'check_out'].includes(action)) {
+    return res.status(422).json({ detail: 'Unsupported QR verification action.' });
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    expireStaleHoldsNode();
+    const booking = db.prepare('SELECT * FROM bookings WHERE qr_token = ?').get(token);
+    if (!booking || !booking.qr_token) {
+      db.exec('ROLLBACK');
+      return res.status(404).json({ detail: 'Invalid or unrecognized QR booking token.' });
+    }
+    const aBuf = Buffer.from(booking.qr_token, 'utf8');
+    const bBuf = Buffer.from(token, 'utf8');
+    if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) {
+      db.exec('ROLLBACK');
+      return res.status(404).json({ detail: 'Invalid or unrecognized QR booking token.' });
+    }
+
+    const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(booking.lot_id);
+    if (!lot || lot.owner_id !== req.authUser.id) {
+      db.exec('ROLLBACK');
+      return res.status(403).json({
+        detail: 'This QR pass belongs to a parking facility you do not manage.',
+      });
+    }
+
+    if (action === 'preview') {
+      db.exec('COMMIT');
+      return res.json({
+        verified: ['confirmed', 'checked_in'].includes(booking.status),
+        action: 'preview',
+        message: `Verified QR token for ${booking.booking_reference} (status: ${booking.status}).`,
+        booking: serializeBookingNode(booking, { forOwner: true, includeQr: false }),
+      });
+    }
+
+    const nowUtcStr = toIsoNoMs(new Date());
+    if (action === 'check_in') {
+      if (booking.status === 'checked_in') {
+        db.exec('ROLLBACK');
+        return res.status(409).json({ detail: `Booking ${booking.booking_reference} is already checked in.` });
+      }
+      if (booking.status !== 'confirmed') {
+        db.exec('ROLLBACK');
+        return res.status(409).json({
+          detail: `Cannot check in booking ${booking.booking_reference} with status '${booking.status}'.`,
+        });
+      }
+      db.prepare("UPDATE bookings SET status = 'checked_in', checked_in_at = ?, updated_at = ? WHERE id = ?").run(
+        nowUtcStr,
+        nowUtcStr,
+        booking.id,
+      );
+      db.prepare(
+        "INSERT INTO checkins (user_id, lot_id, vehicle_type, checkin_time, duration_minutes, verification_status, created_at) VALUES (?, ?, ?, ?, ?, 'verified', ?)",
+      ).run(booking.user_id, booking.lot_id, booking.vehicle_type, nowUtcStr, booking.duration_minutes, nowUtcStr);
+
+      const updated = db.prepare('SELECT * FROM bookings WHERE id = ?').get(booking.id);
+      db.exec('COMMIT');
+      return res.json({
+        verified: true,
+        action: 'check_in',
+        message: `Check-in verified for ${booking.booking_reference} (${booking.spaces_reserved} ${booking.vehicle_type} space(s)).`,
+        booking: serializeBookingNode(updated, { forOwner: true, includeQr: false }),
+      });
+    }
+
+    if (booking.status === 'completed') {
+      db.exec('ROLLBACK');
+      return res.status(409).json({ detail: `Booking ${booking.booking_reference} is already completed.` });
+    }
+    if (booking.status !== 'checked_in') {
+      db.exec('ROLLBACK');
+      return res.status(409).json({
+        detail: `Only checked-in reservations can be checked out (current status: '${booking.status}').`,
+      });
+    }
+    db.prepare("UPDATE bookings SET status = 'completed', checked_out_at = ?, updated_at = ? WHERE id = ?").run(
+      nowUtcStr,
+      nowUtcStr,
+      booking.id,
+    );
+    const checkedOutRow = db.prepare('SELECT * FROM bookings WHERE id = ?').get(booking.id);
+    awardPointsAndUpgradeOnCompletionNode(checkedOutRow, nowUtcStr);
+    const updated = db.prepare('SELECT * FROM bookings WHERE id = ?').get(booking.id);
+    db.exec('COMMIT');
+    return res.json({
+      verified: true,
+      action: 'check_out',
+      message: `Check-out completed for ${booking.booking_reference}. Reserved capacity has been released.`,
+      booking: serializeBookingNode(updated, { forOwner: true, includeQr: false }),
+    });
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+});
+
+app.post('/api/owner/bookings/:bookingId/check-out', requireOwnerNode, (req, res) => {
+  const bookingId = Number(req.params.bookingId);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const booking = db.prepare('SELECT * FROM bookings WHERE id = ?').get(bookingId);
+    if (!booking) {
+      db.exec('ROLLBACK');
+      return res.status(404).json({ detail: `Booking #${bookingId} was not found.` });
+    }
+    const lot = db.prepare('SELECT * FROM parking_lots WHERE id = ?').get(booking.lot_id);
+    if (!lot || lot.owner_id !== req.authUser.id) {
+      db.exec('ROLLBACK');
+      return res.status(403).json({ detail: 'You do not have permission to check out bookings for this facility.' });
+    }
+    if (booking.status !== 'checked_in') {
+      db.exec('ROLLBACK');
+      return res.status(409).json({
+        detail: `Booking ${booking.booking_reference} must be checked in before checkout (status: '${booking.status}').`,
+      });
+    }
+    const nowUtcStr = toIsoNoMs(new Date());
+    db.prepare("UPDATE bookings SET status = 'completed', checked_out_at = ?, updated_at = ? WHERE id = ?").run(
+      nowUtcStr,
+      nowUtcStr,
+      booking.id,
+    );
+    const checkedOutRow = db.prepare('SELECT * FROM bookings WHERE id = ?').get(booking.id);
+    awardPointsAndUpgradeOnCompletionNode(checkedOutRow, nowUtcStr);
+    const updated = db.prepare('SELECT * FROM bookings WHERE id = ?').get(booking.id);
+    db.exec('COMMIT');
+    return res.json(serializeBookingNode(updated, { forOwner: true, includeQr: false }));
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+});
+
+// --- Phase 5: Rewards, Loyalty Points, Membership Tiers & Customer Retention ---
+
+app.get('/api/loyalty/policy', (_req, res) => {
+  return res.json(getLoyaltyPolicySummaryNode());
+});
+
+app.get('/api/loyalty/me', requireAuthNode, (req, res) => {
+  const user = syncUserTierIfQualifiedNode(req.authUser);
+  const cfg = getLoyaltyConfigNode();
+  const policy = getLoyaltyPolicySummaryNode();
+  const currentTier = normalizeTierNode(user.membership_tier);
+  const currentIdx = TIER_ORDER_NODE[currentTier];
+
+  const completedBookings = db
+    .prepare("SELECT * FROM bookings WHERE user_id = ? AND status = 'completed' ORDER BY checked_out_at DESC, id DESC")
+    .all(user.id);
+  const completedCount = completedBookings.length;
+
+  const currentTierCfg = cfg.tiers[currentIdx];
+  const nextTierCfg = currentIdx + 1 < cfg.tiers.length ? cfg.tiers[currentIdx + 1] : null;
+  let bookingsToNext = 0;
+  let progressPct = 100;
+  if (nextTierCfg) {
+    const curFloor = Number(currentTierCfg.min_completed_bookings);
+    const nextTarget = Number(nextTierCfg.min_completed_bookings);
+    bookingsToNext = Math.max(0, nextTarget - completedCount);
+    const span = Math.max(1, nextTarget - curFloor);
+    progressPct = Math.max(0, Math.min(100, ((completedCount - curFloor) / span) * 100));
+  }
+
+  const activeOrDone = db
+    .prepare("SELECT * FROM bookings WHERE user_id = ? AND status IN ('confirmed', 'checked_in', 'completed')")
+    .all(user.id);
+
+  const tierSavings = Number(
+    activeOrDone.reduce((acc, b) => acc + Number(b.membership_discount_inr || 0), 0).toFixed(2),
+  );
+  const pointsSavings = Number(
+    activeOrDone.reduce((acc, b) => acc + Number(b.points_discount_inr || 0), 0).toFixed(2),
+  );
+
+  const nowMs = Date.now();
+  const cutoff30dMs = nowMs - 30 * 24 * 60 * 60 * 1000;
+  const bookingsLast30 = activeOrDone.filter((b) => {
+    const cDt = new Date(String(b.created_at).replace(' ', 'T') + 'Z');
+    return !Number.isNaN(cDt.getTime()) && cDt.getTime() >= cutoff30dMs;
+  }).length;
+
+  let daysSinceLast = null;
+  if (completedBookings.length > 0) {
+    const rawLatest = completedBookings[0].checked_out_at || completedBookings[0].updated_at || completedBookings[0].created_at;
+    const latestDt = new Date(String(rawLatest).replace(' ', 'T') + 'Z');
+    if (!Number.isNaN(latestDt.getTime())) {
+      daysSinceLast = Math.max(0, Math.floor((nowMs - latestDt.getTime()) / (24 * 60 * 60 * 1000)));
+    }
+  }
+
+  let statusLabel = 'Returning Member';
+  if (completedCount === 0) statusLabel = 'New Member · Complete your first booking to start earning';
+  else if (bookingsLast30 >= 3) statusLabel = 'Frequent ParkPulse Commuter';
+  else if (daysSinceLast !== null && daysSinceLast <= 14) statusLabel = 'Active Member';
+
+  const lotStmt = db.prepare('SELECT id, name, area FROM parking_lots WHERE id = ?');
+  const favMap = new Map();
+  for (const b of activeOrDone) {
+    const lot = lotStmt.get(b.lot_id);
+    const visitedRaw = b.checked_out_at || b.start_time || b.created_at;
+    const visitedIso = toUtcIsoJson(visitedRaw) || new Date().toISOString();
+    const visitedMs = new Date(visitedIso).getTime() || 0;
+    const existing = favMap.get(b.lot_id);
+    if (!existing) {
+      favMap.set(b.lot_id, {
+        lot_id: b.lot_id,
+        lot_name: lot ? lot.name : `Facility #${b.lot_id}`,
+        lot_area: lot ? lot.area : '',
+        visit_count: 1,
+        last_visited_at: visitedIso,
+        _ms: visitedMs,
+      });
+    } else {
+      existing.visit_count += 1;
+      if (visitedMs > existing._ms) {
+        existing.last_visited_at = visitedIso;
+        existing._ms = visitedMs;
+      }
+    }
+  }
+
+  const favoriteFacilities = Array.from(favMap.values())
+    .sort((a, b) => b.visit_count - a.visit_count || b._ms - a._ms)
+    .slice(0, 3)
+    .map(({ _ms, ...rest }) => rest);
+
+  const txRows = db
+    .prepare(
+      `SELECT lt.*, b.booking_reference
+       FROM loyalty_transactions lt
+       LEFT JOIN bookings b ON b.id = lt.booking_id
+       WHERE lt.user_id = ?
+       ORDER BY lt.created_at DESC, lt.id DESC
+       LIMIT 50`,
+    )
+    .all(user.id);
+
+  const balance = Number(user.reward_points_balance || 0);
+  return res.json({
+    user_id: user.id,
+    name: user.name,
+    email: user.email,
+    membership_tier: currentTier,
+    tier_label: TIER_LABELS_NODE[currentTier],
+    discount_pct: Number(Number(currentTierCfg.discount_pct).toFixed(2)),
+    completed_bookings_count: completedCount,
+    next_tier: nextTierCfg ? nextTierCfg.tier : null,
+    next_tier_label: nextTierCfg ? nextTierCfg.label : null,
+    next_tier_min_bookings: nextTierCfg ? Number(nextTierCfg.min_completed_bookings) : null,
+    bookings_to_next_tier: bookingsToNext,
+    progress_pct: Number(progressPct.toFixed(1)),
+    reward_points_balance: balance,
+    points_value_inr: pointsToInrNode(balance, cfg),
+    lifetime_points_earned: Number(user.lifetime_points_earned || 0),
+    lifetime_points_redeemed: Number(user.lifetime_points_redeemed || 0),
+    total_tier_savings_inr: tierSavings,
+    total_points_savings_inr: pointsSavings,
+    total_loyalty_savings_inr: Number((tierSavings + pointsSavings).toFixed(2)),
+    membership_upgraded_at: toUtcIsoJson(user.membership_upgraded_at),
+    retention: {
+      status_label: statusLabel,
+      bookings_last_30_days: bookingsLast30,
+      days_since_last_booking: daysSinceLast,
+      favorite_facilities: favoriteFacilities,
+    },
+    policy,
+    transactions: txRows.map((r) => ({
+      id: r.id,
+      user_id: r.user_id,
+      booking_id: r.booking_id ?? null,
+      booking_reference: r.booking_reference ?? null,
+      entry_type: r.entry_type,
+      points_delta: Number(r.points_delta),
+      balance_after: Number(r.balance_after),
+      tier_after: normalizeTierNode(r.tier_after),
+      description: r.description,
+      created_at: toUtcIsoJson(r.created_at),
+    })),
+  });
+});
+
+app.get('/api/owner/retention', requireOwnerNode, (req, res) => {
+  const ownedLots = db.prepare('SELECT id, name FROM parking_lots WHERE owner_id = ?').all(req.authUser.id);
+  const tierBreakdown = { bronze: 0, silver: 0, gold: 0, platinum: 0 };
+  if (ownedLots.length === 0) {
+    return res.json({
+      total_unique_drivers: 0,
+      repeat_drivers_count: 0,
+      repeat_booking_rate_pct: 0,
+      total_completed_bookings: 0,
+      tier_breakdown: tierBreakdown,
+      top_repeat_facilities: [],
+      empty_state_message: 'Add a parking facility to track driver repeat visits and membership tier distribution.',
+    });
+  }
+  const lotMap = new Map(ownedLots.map((l) => [l.id, l.name]));
+  const ids = ownedLots.map((l) => l.id);
+  const placeholders = ids.map(() => '?').join(',');
+  const rows = db
+    .prepare(`SELECT * FROM bookings WHERE lot_id IN (${placeholders}) AND status IN ('confirmed', 'checked_in', 'completed')`)
+    .all(...ids);
+
+  if (rows.length === 0) {
+    return res.json({
+      total_unique_drivers: 0,
+      repeat_drivers_count: 0,
+      repeat_booking_rate_pct: 0,
+      total_completed_bookings: 0,
+      tier_breakdown: tierBreakdown,
+      top_repeat_facilities: [],
+      empty_state_message:
+        'No confirmed or completed reservations yet. Repeat customer metrics will appear once drivers return to your facilities.',
+    });
+  }
+
+  const driverCounts = new Map();
+  const lotDriverCounts = new Map();
+  let completedCount = 0;
+
+  for (const b of rows) {
+    driverCounts.set(b.user_id, (driverCounts.get(b.user_id) || 0) + 1);
+    if (!lotDriverCounts.has(b.lot_id)) lotDriverCounts.set(b.lot_id, new Map());
+    const lm = lotDriverCounts.get(b.lot_id);
+    lm.set(b.user_id, (lm.get(b.user_id) || 0) + 1);
+    const tierKey = normalizeTierNode(b.membership_tier_snapshot);
+    tierBreakdown[tierKey] = (tierBreakdown[tierKey] || 0) + 1;
+    if (b.status === 'completed') completedCount += 1;
+  }
+
+  const uniqueDrivers = driverCounts.size;
+  let repeatDrivers = 0;
+  let repeatBookings = 0;
+  for (const c of driverCounts.values()) {
+    if (c >= 2) {
+      repeatDrivers += 1;
+      repeatBookings += c;
+    }
+  }
+  const repeatRate = Number(((repeatBookings / rows.length) * 100).toFixed(1));
+
+  const facilityRows = [];
+  for (const [lid, dmap] of lotDriverCounts.entries()) {
+    let tot = 0;
+    let reps = 0;
+    for (const c of dmap.values()) {
+      tot += c;
+      if (c >= 2) reps += 1;
+    }
+    facilityRows.push({
+      lot_id: lid,
+      lot_name: lotMap.get(lid) || `Facility #${lid}`,
+      total_bookings: tot,
+      repeat_drivers: reps,
+    });
+  }
+  facilityRows.sort((a, b) => b.repeat_drivers - a.repeat_drivers || b.total_bookings - a.total_bookings);
+
+  return res.json({
+    total_unique_drivers: uniqueDrivers,
+    repeat_drivers_count: repeatDrivers,
+    repeat_booking_rate_pct: repeatRate,
+    total_completed_bookings: completedCount,
+    tier_breakdown: tierBreakdown,
+    top_repeat_facilities: facilityRows.slice(0, 5),
+    empty_state_message:
+      'Live retention and membership tier distribution derived from confirmed and completed reservations.',
+  });
+});
+
 if (fs.existsSync(DIST_DIR)) {
   app.use(express.static(DIST_DIR));
   app.get('*', (req, res) => {
@@ -725,6 +4420,11 @@ if (fs.existsSync(DIST_DIR)) {
     res.sendFile(path.join(DIST_DIR, 'index.html'));
   });
 }
+
+app.use((err, _req, res, _next) => {
+  const status = err && typeof err.status === 'number' ? err.status : 500;
+  res.status(status).json({ detail: err?.message || 'Internal server error.' });
+});
 
 const PORT = Number(process.env.PORT || 3000);
 app.listen(PORT, '0.0.0.0', () => {

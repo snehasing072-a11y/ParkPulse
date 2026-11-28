@@ -111,3 +111,772 @@ class PipelineStatusResponse(BaseModel):
     earliest_timestamp: Optional[datetime]
     latest_timestamp: Optional[datetime]
     tables: list[str]
+
+
+class GeocodeResultResponse(BaseModel):
+    query: str
+    display_name: str
+    latitude: float
+    longitude: float
+    source: str
+    is_fallback: bool
+    accuracy: str
+    cached: bool
+    warning: Optional[str] = None
+
+
+class DiscoverQueryEcho(BaseModel):
+    destination: str
+    arrival_time: str
+    vehicle_type: str
+    duration_minutes: int
+    max_walking_distance_m: int
+    preference: str
+    availability_filter: str
+    sort_by: str
+
+
+class DiscoverLotItem(BaseModel):
+    id: int
+    name: str
+    address: str
+    area: str
+    lot_type: str
+    latitude: float
+    longitude: float
+    capacity: int
+    price_per_hour: float
+    estimated_total_cost: float
+    supported_vehicles: str
+    opening_time: str
+    closing_time: str
+    is_24_hours: bool
+    closes_before_departure: bool
+    distance_m: int
+    estimated_walking_minutes: int
+    latest_occupied_slots: Optional[int] = None
+    latest_free_slots: Optional[int] = None
+    latest_occupancy_rate: Optional[float] = None
+    availability_status: str
+    availability_source: str
+    data_label: str
+    latest_timestamp: Optional[datetime] = None
+    confidence: Optional[float] = None
+    lower_bound_free_slots: Optional[int] = None
+    upper_bound_free_slots: Optional[int] = None
+    high_uncertainty: bool = False
+    uncertainty_warning: Optional[str] = None
+    score: Optional[float] = None
+
+
+class DiscoverResponse(BaseModel):
+    search_id: Optional[int] = None
+    query: DiscoverQueryEcho
+    geocoding: GeocodeResultResponse
+    radius_expanded: bool
+    requested_radius_m: int
+    effective_radius_m: int
+    total_results: int
+    excluded_closed_count: int
+    excluded_vehicle_count: int
+    excluded_availability_count: int
+    message: str
+    results: list[DiscoverLotItem]
+
+
+class ModelMetricsSummary(BaseModel):
+    model_name: str
+    mae: float
+    rmse: float
+    baseline_mae: float
+    baseline_rmse: float
+    mae_improvement_pct: float
+    rmse_improvement_pct: float
+    model_beats_baseline: bool
+    active_source: str
+    dataset_source: str
+    sample_count: int
+    train_sample_count: int
+    test_sample_count: int
+    train_start: str
+    train_end: str
+    test_start: str
+    test_end: str
+    trained_at: str
+
+
+class PredictResponse(BaseModel):
+    lot_id: int
+    lot_name: str
+    capacity: int
+    arrival_time: str
+    predicted_occupied_slots: Optional[int] = None
+    predicted_occupancy_rate: Optional[float] = None
+    predicted_free_slots: Optional[int] = None
+    lower_bound_occupied_slots: Optional[int] = None
+    upper_bound_occupied_slots: Optional[int] = None
+    lower_bound_free_slots: Optional[int] = None
+    upper_bound_free_slots: Optional[int] = None
+    availability_source: str
+    data_label: str
+    confidence: float
+    uncertainty_interval_width: float
+    high_uncertainty: bool
+    uncertainty_warning: Optional[str] = None
+    last_updated: Optional[str] = None
+    model_metrics: Optional[ModelMetricsSummary] = None
+    data_source_explanation: str
+
+
+class DatasetQualityReport(BaseModel):
+    total_records: int
+    lots_present: int
+    expected_lots: int
+    min_records_per_lot: int
+    max_records_per_lot: int
+    missing_values_count: int
+    duplicate_records_count: int
+    earliest_timestamp: Optional[str] = None
+    latest_timestamp: Optional[str] = None
+    span_days: float
+    source_types: dict[str, int]
+    occupancy_rate_mean: Optional[float] = None
+    occupancy_rate_std: Optional[float] = None
+    occupancy_rate_min: Optional[float] = None
+    occupancy_rate_p25: Optional[float] = None
+    occupancy_rate_median: Optional[float] = None
+    occupancy_rate_p75: Optional[float] = None
+    occupancy_rate_max: Optional[float] = None
+    data_consistent: bool = True
+    sufficient_for_training: bool
+
+
+class DashboardLotOption(BaseModel):
+    id: int
+    name: str
+    area: str
+    lot_type: str
+    capacity: int
+
+
+class DashboardForecastPoint(BaseModel):
+    hour: int
+    hour_label: str
+    timestamp: str
+    predicted_occupancy_pct: Optional[float] = None
+    predicted_free_slots: Optional[int] = None
+    lower_free_slots: Optional[int] = None
+    upper_free_slots: Optional[int] = None
+    lower_occupancy_pct: Optional[float] = None
+    upper_occupancy_pct: Optional[float] = None
+    confidence: float
+    high_uncertainty: bool
+    availability_source: str
+
+
+class DashboardTestSeriesPoint(BaseModel):
+    timestamp: str
+    label: str
+    actual_occupancy_pct: float
+    predicted_occupancy_pct: float
+    baseline_occupancy_pct: float
+    lower_pct: float
+    upper_pct: float
+
+
+class DashboardDailyPatternPoint(BaseModel):
+    hour: int
+    hour_label: str
+    weekday_pct: float
+    weekend_pct: float
+
+
+class DashboardMetricsResponse(BaseModel):
+    evaluation_notice: str
+    lot: DashboardLotOption
+    all_lots: list[DashboardLotOption]
+    dataset_quality: DatasetQualityReport
+    model_metrics: ModelMetricsSummary
+    selected_prediction: PredictResponse
+    forecast_24h: list[DashboardForecastPoint]
+    actual_vs_predicted: list[DashboardTestSeriesPoint]
+    daily_pattern: list[DashboardDailyPatternPoint]
+
+
+UserRoleType = Literal["driver", "owner"]
+LotCategoryType = Literal["market", "office", "mall", "transit", "campus"]
+SupportedVehiclesType = Literal["car", "bike", "both"]
+
+
+class RegisterRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    email: str = Field(..., min_length=5, max_length=255)
+    password: str = Field(..., min_length=8, max_length=128)
+    role: UserRoleType = "driver"
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Name must be at least 2 characters long.")
+        return cleaned
+
+    @field_validator("email")
+    @classmethod
+    def clean_email(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if "@" not in cleaned or "." not in cleaned.split("@", 1)[-1]:
+            raise ValueError("Enter a valid email address.")
+        return cleaned
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=255)
+    password: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def clean_email(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if "@" not in cleaned:
+            raise ValueError("Enter a valid email address.")
+        return cleaned
+
+
+class UserPublic(BaseModel):
+    id: int
+    name: str
+    email: str
+    role: str
+    membership_tier: str = "bronze"
+    reward_points_balance: int = 0
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class AuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserPublic
+
+
+class SessionResponse(BaseModel):
+    authenticated: bool
+    access_token: Optional[str] = None
+    user: Optional[UserPublic] = None
+
+
+def _validate_hhmm(value: str, allow_24_end: bool = False) -> str:
+    cleaned = value.strip()
+    if allow_24_end and cleaned == "24:00":
+        return cleaned
+    parts = cleaned.split(":")
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        raise ValueError("Time must be in HH:MM format.")
+    hh, mm = int(parts[0]), int(parts[1])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError("Time must be a valid 24-hour time (HH:MM).")
+    return f"{hh:02d}:{mm:02d}"
+
+
+class OwnerFacilityCreate(BaseModel):
+    name: str = Field(..., min_length=3, max_length=160)
+    address: str = Field(..., min_length=5, max_length=255)
+    area: str = Field(..., min_length=2, max_length=100)
+    lot_type: LotCategoryType
+    latitude: float = Field(..., ge=-90.0, le=90.0)
+    longitude: float = Field(..., ge=-180.0, le=180.0)
+    capacity: int = Field(..., ge=1, le=10000)
+    bookable_capacity: int = Field(..., ge=0, le=10000)
+    price_per_hour: float = Field(..., ge=0.0, le=5000.0)
+    supported_vehicles: SupportedVehiclesType
+    opening_time: str = Field("06:00", pattern=r"^\d{2}:\d{2}$")
+    closing_time: str = Field("22:00", pattern=r"^\d{2}:\d{2}$")
+    is_24_hours: bool = False
+    is_active: bool = True
+
+    @field_validator("name", "address", "area")
+    @classmethod
+    def strip_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field cannot be empty.")
+        return cleaned
+
+    @field_validator("opening_time")
+    @classmethod
+    def validate_open(cls, value: str) -> str:
+        return _validate_hhmm(value, allow_24_end=False)
+
+    @field_validator("closing_time")
+    @classmethod
+    def validate_close(cls, value: str) -> str:
+        return _validate_hhmm(value, allow_24_end=True)
+
+    def validate_business_rules(self) -> None:
+        if self.bookable_capacity > self.capacity:
+            raise ValueError("Bookable capacity cannot exceed total parking capacity.")
+        if not self.is_24_hours and self.opening_time == self.closing_time:
+            raise ValueError("Opening and closing times cannot be identical unless marked 24 Hours.")
+
+
+class OwnerFacilityUpdate(OwnerFacilityCreate):
+    pass
+
+
+class OwnerFacilityStatusUpdate(BaseModel):
+    is_active: bool
+
+
+class OwnerFacilityResponse(BaseModel):
+    id: int
+    owner_id: Optional[int] = None
+    name: str
+    address: str
+    area: str
+    lot_type: str
+    latitude: float
+    longitude: float
+    capacity: int
+    bookable_capacity: int
+    price_per_hour: float
+    supported_vehicles: str
+    opening_time: str
+    closing_time: str
+    is_24_hours: bool
+    is_active: bool
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class OwnerBookingStats(BaseModel):
+    status: str
+    total_bookings: int
+    active_reservations: int
+    upcoming_bookings: int
+    occupied_spaces: int = 0
+    completed_bookings: int = 0
+    total_revenue_inr: float
+    platform_fees_inr: float = 0.0
+    empty_state_message: str
+
+
+class OwnerDashboardSummary(BaseModel):
+    total_facilities: int
+    active_facilities: int
+    inactive_facilities: int
+    total_capacity: int
+    total_bookable_capacity: int
+    booking_stats: OwnerBookingStats
+
+
+class OwnerDashboardResponse(BaseModel):
+    owner: UserPublic
+    summary: OwnerDashboardSummary
+    facilities: list[OwnerFacilityResponse]
+
+
+# --- Phase 4: Smart Booking, Holds, Payments, Ledger & QR Verification ---
+
+PaymentMethodType = Literal["test_upi", "test_card", "test_wallet"]
+PaymentOutcomeType = Literal["success", "fail"]
+QrActionType = Literal["preview", "check_in", "check_out"]
+
+
+class PricingBreakdown(BaseModel):
+    price_per_hour: float
+    duration_minutes: int
+    spaces_reserved: int
+    base_parking_amount_inr: float = 0.0
+    membership_tier: str = "bronze"
+    membership_discount_pct: float = 0.0
+    membership_discount_inr: float = 0.0
+    points_redeemed: int = 0
+    points_discount_inr: float = 0.0
+    estimated_points_earned: int = 0
+    parking_amount_inr: float
+    convenience_fee_inr: float
+    convenience_fee_label: str
+    total_amount_inr: float
+    owner_payout_inr: float
+    parkpulse_revenue_inr: float
+    currency: str = "INR"
+    payment_mode: str = "test_mode"
+
+
+class CancellationPolicySummary(BaseModel):
+    free_cancellation_minutes_before: int
+    late_cancellation_fee_rate: float
+    late_cancellation_fee_pct: int
+    late_cancellation_max_fee_inr: float
+    no_show_grace_minutes: int
+    no_show_fee_rate: float
+    no_show_fee_pct: int
+    no_show_max_fee_inr: float
+    policy_summary: str
+
+
+class BookingAvailabilityResponse(BaseModel):
+    lot_id: int
+    lot_name: str
+    lot_address: str
+    lot_area: str
+    supported_vehicles: str
+    opening_time: str
+    closing_time: str
+    is_24_hours: bool
+    is_active: bool
+    start_time: str
+    end_time: str
+    duration_minutes: int
+    vehicle_type: str
+    spaces_requested: int
+    total_physical_capacity: int
+    bookable_capacity: int
+    max_overlapping_reserved: int
+    available_bookable_spaces: int
+    overlapping_active_bookings: int
+    is_bookable: bool
+    unavailable_reason: Optional[str] = None
+    pricing: PricingBreakdown
+    free_cancellation_deadline: str
+    cancellation_policy: CancellationPolicySummary
+    inventory_source: str = "Confirmed Owner Bookable Capacity"
+
+
+class BookingHoldRequest(BaseModel):
+    lot_id: int = Field(..., ge=1)
+    start_time: str = Field(..., min_length=10, max_length=40)
+    end_time: str = Field(..., min_length=10, max_length=40)
+    vehicle_type: VehicleType
+    vehicle_number: Optional[str] = Field(None, max_length=24)
+    spaces_reserved: int = Field(1, ge=1, le=20)
+    redeem_points: int = Field(0, ge=0, le=100000)
+
+    @field_validator("vehicle_number")
+    @classmethod
+    def clean_vehicle_number(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip().upper()
+        if not cleaned:
+            return None
+        if len(cleaned) < 4:
+            raise ValueError("Vehicle registration number must be at least 4 characters if provided.")
+        return cleaned
+
+
+class BookingPayRequest(BaseModel):
+    payment_method: PaymentMethodType = "test_upi"
+    simulate_outcome: PaymentOutcomeType = "success"
+
+
+class BookingCancelRequest(BaseModel):
+    reason: Optional[str] = Field(None, max_length=255)
+
+
+class OwnerBookingCancelRequest(BaseModel):
+    reason: str = Field(..., min_length=5, max_length=255)
+    is_facility_issue: bool = True
+
+    @field_validator("reason")
+    @classmethod
+    def clean_reason(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 5:
+            raise ValueError("Please provide a cancellation reason (at least 5 characters).")
+        return cleaned
+
+
+class CancellationPreviewResponse(BaseModel):
+    booking_id: int
+    booking_reference: str
+    status: str
+    can_cancel: bool
+    cannot_cancel_reason: Optional[str] = None
+    is_free_cancellation: bool
+    free_cancellation_deadline: datetime
+    minutes_until_arrival: int
+    cancellation_type: str
+    parking_amount_inr: float
+    convenience_fee_inr: float
+    total_paid_inr: float
+    cancellation_fee_inr: float
+    parking_refund_inr: float
+    convenience_fee_refund_inr: float
+    refund_amount_inr: float
+    late_fee_rate_pct: int
+    late_fee_max_inr: float
+    payment_mode: str = "test_mode"
+    policy_note: str
+
+
+class PaymentTransactionResponse(BaseModel):
+    id: int
+    booking_id: int
+    payment_reference: str
+    transaction_type: str = "charge"
+    parent_payment_id: Optional[int] = None
+    payment_mode: str
+    payment_method: str
+    parking_amount_inr: float
+    convenience_fee_inr: float
+    total_amount_inr: float
+    currency: str
+    status: str
+    failure_reason: Optional[str] = None
+    is_test_mode: bool
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class LedgerEntryResponse(BaseModel):
+    id: int
+    booking_id: int
+    booking_reference: Optional[str] = None
+    payment_id: int
+    lot_id: int
+    lot_name: Optional[str] = None
+    owner_id: Optional[int] = None
+    entry_type: str
+    beneficiary_type: str
+    amount_inr: float
+    currency: str
+    settlement_mode: str
+    description: str
+    created_at: datetime
+
+
+class BookingRecordResponse(BaseModel):
+    id: int
+    booking_reference: str
+    user_id: int
+    customer_name: Optional[str] = None
+    customer_email: Optional[str] = None
+    lot_id: int
+    lot_name: str
+    lot_address: str
+    lot_area: str
+    vehicle_type: str
+    vehicle_number: Optional[str] = None
+    spaces_reserved: int
+    start_time: datetime
+    end_time: datetime
+    duration_minutes: int
+    price_per_hour_snapshot: float
+    base_parking_amount_inr: float = 0.0
+    membership_tier_snapshot: str = "bronze"
+    membership_discount_pct: float = 0.0
+    membership_discount_inr: float = 0.0
+    points_redeemed: int = 0
+    points_discount_inr: float = 0.0
+    points_earned: int = 0
+    parking_amount_inr: float
+    convenience_fee_inr: float
+    total_amount_inr: float
+    owner_payout_inr: float
+    parkpulse_revenue_inr: float
+    status: str
+    display_category: str
+    hold_expires_at: Optional[datetime] = None
+    free_cancellation_deadline: datetime
+    no_show_eligible_at: datetime
+    is_free_cancellation_available: bool
+    qr_token: Optional[str] = None
+    checked_in_at: Optional[datetime] = None
+    checked_out_at: Optional[datetime] = None
+    cancelled_at: Optional[datetime] = None
+    cancellation_reason: Optional[str] = None
+    cancelled_by: Optional[str] = None
+    cancellation_type: Optional[str] = None
+    cancellation_fee_inr: float = 0.0
+    refund_amount_inr: float = 0.0
+    refund_reference: Optional[str] = None
+    no_show_marked_at: Optional[datetime] = None
+    payment_mode: str = "test_mode"
+    payment_status: Optional[str] = None
+    payment_reference: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class DriverBookingsSummary(BaseModel):
+    active_count: int
+    upcoming_count: int
+    completed_count: int
+    cancelled_count: int
+    no_show_count: int = 0
+    total_spent_inr: float
+    total_refunded_inr: float = 0.0
+
+
+class DriverBookingsListResponse(BaseModel):
+    summary: DriverBookingsSummary
+    policy: CancellationPolicySummary
+    bookings: list[BookingRecordResponse]
+
+
+class OwnerBookingsSummary(BaseModel):
+    upcoming_count: int
+    occupied_count: int
+    occupied_spaces: int
+    completed_count: int
+    cancelled_count: int
+    no_show_count: int = 0
+    incident_count: int = 0
+    owner_earnings_inr: float
+    parkpulse_fees_inr: float
+    total_gross_inr: float
+
+
+class OwnerBookingsListResponse(BaseModel):
+    summary: OwnerBookingsSummary
+    policy: CancellationPolicySummary
+    bookings: list[BookingRecordResponse]
+
+
+class OwnerLedgerResponse(BaseModel):
+    owner_earnings_inr: float
+    parkpulse_fees_inr: float
+    total_gross_inr: float
+    settlement_notice: str
+    entries: list[LedgerEntryResponse]
+
+
+class CancellationIncidentResponse(BaseModel):
+    id: int
+    booking_id: int
+    booking_reference: Optional[str] = None
+    lot_id: int
+    lot_name: Optional[str] = None
+    owner_id: Optional[int] = None
+    incident_type: str
+    reason: str
+    refund_amount_inr: float
+    status: str
+    created_at: datetime
+
+
+class OwnerIncidentsResponse(BaseModel):
+    total_incidents: int
+    incidents: list[CancellationIncidentResponse]
+
+
+class OwnerQrVerifyRequest(BaseModel):
+    qr_token: str = Field(..., min_length=8, max_length=160)
+    action: QrActionType = "check_in"
+
+    @field_validator("qr_token")
+    @classmethod
+    def strip_token(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 8:
+            raise ValueError("Enter a valid QR booking token.")
+        return cleaned
+
+
+class OwnerQrVerifyResponse(BaseModel):
+    verified: bool
+    action: str
+    message: str
+    booking: BookingRecordResponse
+
+
+# --- Phase 5: Membership Tiers, Reward Points & Customer Retention ---
+
+
+class MembershipTierConfigItem(BaseModel):
+    tier: str
+    label: str
+    min_completed_bookings: int
+    discount_pct: float
+    benefits: str
+
+
+class LoyaltyPolicySummary(BaseModel):
+    tiers: list[MembershipTierConfigItem]
+    inr_per_point_earned: float
+    inr_per_100_points_redeemed: float
+    min_redeem_points: int
+    convenience_fees_excluded: bool = True
+    downgrade_protection: bool = True
+    policy_summary: str
+
+
+class LoyaltyTransactionResponse(BaseModel):
+    id: int
+    user_id: int
+    booking_id: Optional[int] = None
+    booking_reference: Optional[str] = None
+    entry_type: str
+    points_delta: int
+    balance_after: int
+    tier_after: str
+    description: str
+    created_at: datetime
+
+
+class FavoriteFacilityItem(BaseModel):
+    lot_id: int
+    lot_name: str
+    lot_area: str
+    visit_count: int
+    last_visited_at: datetime
+
+
+class CustomerRetentionInsights(BaseModel):
+    status_label: str
+    bookings_last_30_days: int
+    days_since_last_booking: Optional[int] = None
+    favorite_facilities: list[FavoriteFacilityItem]
+
+
+class CustomerLoyaltyProfileResponse(BaseModel):
+    user_id: int
+    name: str
+    email: str
+    membership_tier: str
+    tier_label: str
+    discount_pct: float
+    completed_bookings_count: int
+    next_tier: Optional[str] = None
+    next_tier_label: Optional[str] = None
+    next_tier_min_bookings: Optional[int] = None
+    bookings_to_next_tier: int = 0
+    progress_pct: float = 0.0
+    reward_points_balance: int
+    points_value_inr: float
+    lifetime_points_earned: int
+    lifetime_points_redeemed: int
+    total_tier_savings_inr: float
+    total_points_savings_inr: float
+    total_loyalty_savings_inr: float
+    membership_upgraded_at: Optional[datetime] = None
+    retention: CustomerRetentionInsights
+    policy: LoyaltyPolicySummary
+    transactions: list[LoyaltyTransactionResponse]
+
+
+class OwnerRetentionFacilityRow(BaseModel):
+    lot_id: int
+    lot_name: str
+    total_bookings: int
+    repeat_drivers: int
+
+
+class OwnerRetentionResponse(BaseModel):
+    total_unique_drivers: int
+    repeat_drivers_count: int
+    repeat_booking_rate_pct: float
+    total_completed_bookings: int
+    tier_breakdown: dict[str, int]
+    top_repeat_facilities: list[OwnerRetentionFacilityRow]
+    empty_state_message: str
+
+
+
+
